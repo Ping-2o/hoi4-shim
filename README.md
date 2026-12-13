@@ -284,6 +284,40 @@ architecture, the `sites.ini` syntax, and every site signature against the
 `hoi4` binary on disk.  Exit code 0 means everything matched (`1` a check
 failed, `2` usage/path error).
 
+### Reading a run summary
+
+A real example from one late-game session (710 s, 1946 save, every layer on):
+
+```
+qos:    p_budget=4 main_qos=user_interactive live_promoted=0 peak_promoted=3
+        promotions_total=3 capped_total=10 tbb_workers_created=13 background_demoted=82
+peace:  rounds=17 inner_ends=6 suppressed=6 flushes=0 rearmed=0 max_batch=1
+render: drawn=11488 skipped=4359 boost=1184 active=5504/4359 saved_ms=181197
+stat:   2.15M calls hits=603k neg_hits=545k syscall=1.88s
+```
+
+| Field | What it means |
+| --- | --- |
+| `qos.p_budget` | Physical P-cores; the main thread plus `p_budget-1` workers may use them. |
+| `qos.peak_promoted` | Most TBB workers ever holding a P slot at once. Never above `p_budget-1`; `3` on a 4-core chip is the correct maximum. |
+| `qos.capped_total` | Extra TBB workers created while the P budget was full. They run as `UTILITY` on E cores, so they cannot oversubscribe the P cluster. |
+| `qos.tbb_workers_created` | Cumulative worker creations, not simultaneous threads (a sample showed only 3 alive at once). |
+| `qos.live_promoted` | Workers holding a P slot at exit; `0` if TBB already tore its pool down. |
+| `qos.promotions_total` | Slot acquisitions over time; it can exceed the budget as workers come and go. |
+| `peace.rounds` | Calls into `CPeaceConference::Apply` wrapped by the peace layer. |
+| `peace.inner_ends` / `suppressed` | The game's own bundle ends seen while we held a reference, and the rebuilds that did not run because of it. |
+| `peace.flushes` | Rebuilds that ran at our end. `0` means the game's own bundle, not ours, hit zero, so the speed-up is not proven yet. |
+| `peace.rearmed` | Guard against an unbalanced inner end. Must be `0`. |
+| `render.skipped` | Frames not drawn while the tick was active (one of every `HOI4_SHIM_RENDER_EVERY`, default 2). |
+| `render.boost` | Frames drawn immediately after genuine user input. |
+| `render.saved_ms` | Estimate, `skipped x average frame interval` - not a measured wall-time win. |
+| `stat.hits` / `neg_hits` | Positive cache hits and cached `ENOENT`/`ENOTDIR` results. |
+| `stat.syscall` | Total time spent in real `stat`/`lstat`/`access` syscalls. |
+
+These numbers come from single sessions, not a controlled A/B run; use them to
+see which layers are doing work, and set `HOI4_SHIM_*_STATS=1` for per-layer
+detail.
+
 ---
 
 ## Developing
