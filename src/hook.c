@@ -75,7 +75,7 @@ typedef struct {
     _Atomic uint64_t native_fallbacks;
 } zhook;
 
-static zhook g_hooks[HZ_HOOK_COUNT];
+static zhook g_hooks[SITE_COUNT];
 
 // Native entry points reached through the trampolines (untracked streams).
 static fn_inflate native_inflate;
@@ -433,91 +433,11 @@ int hoi4_shim_patch_text_seq(void *target, const unsigned char *expect,
                : -4;
 }
 
-// ---------------------------------------------------------------------------
-// generic near-5 hook install for non-zlib layers (peace.c)
-// ---------------------------------------------------------------------------
-
-typedef struct {
-    int state; // 0 = untouched, 1 = installed
-    void *target;
-    void *trampoline;
-    unsigned char saved[5];
-} generic_hook;
-
-static generic_hook g_generic[SITE_COUNT];
-
-int hoi4_shim_install_site_hook(int id, void **trampoline) {
-    if (trampoline)
-        *trampoline = NULL;
-    if (id < 0 || id >= SITE_COUNT)
-        return -1;
-    const site_desc *d = hoi4_shim_site(id);
-    const site_resolution *res = hoi4_shim_site_resolution(id);
-    if (!d || !res || !d->thunk || !hoi4_shim_site_is_resolved(id))
-        return -1;
-    if (d->kind != SITE_KIND_NEAR_HOOK || d->window_len < 5 || d->copy_len < 5)
-        return -1;
-    void *target = res->target;
-    if (!target || !hoi4_shim_sig_match(target, d->sig, d->mask, d->window_len))
-        return -1;
-
-    generic_hook *h = &g_generic[id];
-    if (h->state == 1)
-        return -2;
-
-    void *tramp = NULL;
-    if (d->need_trampoline) {
-        tramp = make_trampoline(target, d->copy_len);
-        if (!tramp)
-            return -3;
-    }
-
-    intptr_t rel = (intptr_t)d->thunk - ((intptr_t)target + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) {
-        if (tramp)
-            munmap(tramp, (size_t)getpagesize());
-        return -3;
-    }
-    unsigned char code[5];
-    code[0] = 0xE9;
-    int32_t rel32 = (int32_t)rel;
-    memcpy(code + 1, &rel32, 4);
-
-    memcpy(h->saved, target, 5);
-    int r = patch_bytes(target, code, 5);
-    if (r != 0) {
-        if (tramp)
-            munmap(tramp, (size_t)getpagesize());
-        return r;
-    }
-    h->target = target;
-    h->trampoline = tramp;
-    h->state = 1;
-    if (trampoline)
-        *trampoline = tramp;
-    return 0;
-}
-
-void hoi4_shim_remove_site_hook(int id) {
-    if (id < 0 || id >= SITE_COUNT)
-        return;
-    generic_hook *h = &g_generic[id];
-    if (h->state != 1 || !h->target)
-        return;
-    if (patch_bytes(h->target, h->saved, 5) != 0) {
-        hoi4_log(HOI4_LOG_ERROR, "hook: %s: rollback failed",
-                 hoi4_shim_site(id)->name);
-        return;
-    }
-    h->state = 0;
-    h->target = NULL;
-}
-
 // Install one hook.  Returns 0 on success, negative on failure.
 static int install_hook(int id, void *target, const unsigned char *expect,
                         const unsigned char *mask, size_t expect_len,
                         size_t copy_len, int need_trampoline) {
-    if (id < 0 || id >= HZ_HOOK_COUNT)
+    if (id < 0 || id >= SITE_COUNT)
         return -1;
     zhook *h = &g_hooks[id];
     const site_desc *d = hoi4_shim_site(id);
@@ -671,12 +591,53 @@ static void install_production(void) {
 
 int hoi4_shim_test_hook(int which, void *target, const unsigned char *expect,
                        size_t expect_len, size_t copy_len) {
-    if (which < 0 || which >= HZ_HOOK_COUNT)
+    if (which < 0 || which >= SITE_COUNT)
         return -1;
     const site_desc *d = hoi4_shim_site(which);
     return install_hook(which, target, expect, NULL, expect_len, copy_len,
                         d ? d->need_trampoline : 0);
 }
+
+// ---------------------------------------------------------------------------
+// generic near-5 installation for non-zlib layers (used by render.c)
+// ---------------------------------------------------------------------------
+
+int hoi4_shim_near_hook_install(int id) {
+    const site_desc *d = hoi4_shim_site(id);
+    const site_resolution *res = hoi4_shim_site_resolution(id);
+    if (!d || !res || !hoi4_shim_site_is_resolved(id))
+        return -1;
+    return install_hook(id, res->target, d->sig, d->mask, d->window_len,
+                        d->copy_len, d->need_trampoline);
+}
+
+void *hoi4_shim_near_hook_original(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return NULL;
+    return g_hooks[id].trampoline;
+}
+
+int hoi4_shim_near_hook_uninstall(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return -1;
+    if (g_hooks[id].state != 1 || !g_hooks[id].target)
+        return -1;
+    unhook(&g_hooks[id]);
+    return 0;
+}
+
+// Compatibility surface used by peace.c: the same shared hook slots as
+// hoi4_shim_near_hook_*(), with the trampoline returned through *trampoline.
+int hoi4_shim_install_site_hook(int id, void **trampoline) {
+    if (trampoline)
+        *trampoline = NULL;
+    int r = hoi4_shim_near_hook_install(id);
+    if (r == 0 && trampoline)
+        *trampoline = hoi4_shim_near_hook_original(id);
+    return r;
+}
+
+void hoi4_shim_remove_site_hook(int id) { hoi4_shim_near_hook_uninstall(id); }
 
 // ---------------------------------------------------------------------------
 // lifecycle

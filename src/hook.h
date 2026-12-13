@@ -42,6 +42,24 @@ enum hz_hook_id {
 int hoi4_shim_test_hook(int which, void *target, const unsigned char *expect,
                        size_t expect_len, size_t copy_len);
 
+// Generic near-5 installation for the non-zlib layers.
+//
+// hoi4_shim_near_hook_install() installs the hook for site `id` using the
+// signature, window and copy length from the central site table.  The thunk
+// must already be assigned with hoi4_shim_sites_set_thunk().  It returns 0 on
+// success, -1 when the site is unresolved / misconfigured, and the same
+// negative codes as hoi4_shim_test_hook() otherwise (fail-open: the caller
+// keeps native behaviour).
+//
+// hoi4_shim_near_hook_original() returns the trampoline (the original
+// prologue followed by a jump back into the function) or NULL.  It is valid
+// only while the hook is installed.
+//
+// hoi4_shim_near_hook_uninstall() restores the original bytes (rollback).
+int hoi4_shim_near_hook_install(int id);
+void *hoi4_shim_near_hook_original(int id);
+int hoi4_shim_near_hook_uninstall(int id);
+
 // Rewrite one byte of executable text.
 //
 // The expect_len bytes at target must equal `expect` and target[patch_off] must

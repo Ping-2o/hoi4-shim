@@ -26,5 +26,6 @@ void hoi4_shim_report_zlib(FILE *f);
 void hoi4_shim_report_alloc(FILE *f);
 void hoi4_shim_report_patch(FILE *f);
 void hoi4_shim_report_peace(FILE *f);
+void hoi4_shim_report_render(FILE *f);
 
 #endif // HOI4_SHIM_REPORT_H

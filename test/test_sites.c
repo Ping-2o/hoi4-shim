@@ -4,10 +4,15 @@
 
 #include "sites.h"
 
+#include <fcntl.h>
 #include <mach-o/loader.h>
 #include <mach/vm_prot.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(cond)                                                              \
@@ -106,6 +111,116 @@ static void test_hint(void) {
                               sizeof sig) == 0);
 }
 
+// ---------------------------------------------------------------------------
+// signature/window match against the real 1.17 game binary
+//
+// The binary is optional: the test skips when it is not installed.  It reuses
+// the shim's own site table and masked matcher, so a stale signature or a
+// duplicated window fails here (and in the doctor) long before the game runs.
+// ---------------------------------------------------------------------------
+
+static const char *find_game_binary(void) {
+    const char *env = getenv("HOI4_TEST_GAME");
+    if (env && *env)
+        return env;
+    static const char *candidates[] = {
+        "/Applications/hoi4.app/Contents/MacOS/hoi4",
+        "/Applications/Hearts of Iron IV.app/Contents/MacOS/hoi4",
+    };
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+        struct stat st;
+        if (stat(candidates[i], &st) == 0)
+            return candidates[i];
+    }
+    const char *home = getenv("HOME");
+    static char doc[1024];
+    if (home) {
+        snprintf(doc, sizeof doc, "%s/Documents/hoi4.app/Contents/MacOS/hoi4",
+                 home);
+        struct stat st;
+        if (stat(doc, &st) == 0)
+            return doc;
+    }
+    return NULL;
+}
+
+static void test_game_signatures(void) {
+    const char *path = find_game_binary();
+    if (!path) {
+        printf("sites/game test: SKIP (no game binary; set HOI4_TEST_GAME)\n");
+        return;
+    }
+
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
+        if (fd >= 0)
+            close(fd);
+        CHECK(0 && "game binary not readable");
+        return;
+    }
+    const unsigned char *file =
+        mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (file == MAP_FAILED) {
+        CHECK(0 && "game binary not mappable");
+        return;
+    }
+
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)file;
+    CHECK(mh->magic == MH_MAGIC_64);
+    uintptr_t text_vmaddr = 0, text_fileoff = 0, text_filesize = 0;
+    if (mh->magic == MH_MAGIC_64) {
+        const unsigned char *p = (const unsigned char *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            const struct load_command *lc = (const struct load_command *)p;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg =
+                    (const struct segment_command_64 *)lc;
+                if (strncmp(seg->segname, "__TEXT", sizeof seg->segname) == 0) {
+                    text_vmaddr = (uintptr_t)seg->vmaddr;
+                    text_fileoff = (uintptr_t)seg->fileoff;
+                    text_filesize = (uintptr_t)seg->filesize;
+                }
+            }
+            p += lc->cmdsize;
+        }
+    }
+    CHECK(text_vmaddr != 0 && text_filesize != 0);
+
+    if (text_vmaddr && text_filesize) {
+        const unsigned char *text = file + text_fileoff;
+        int checked = 0;
+        for (int i = 0; i < hoi4_shim_site_count(); i++) {
+            const site_desc *d = hoi4_shim_site(i);
+            if (!d || !d->sig || !d->window_len)
+                continue;
+            CHECK(d->vmaddr_hint >= text_vmaddr);
+            CHECK(d->vmaddr_hint + d->window_len <= text_vmaddr + text_filesize);
+            if (d->vmaddr_hint < text_vmaddr ||
+                d->vmaddr_hint + d->window_len > text_vmaddr + text_filesize)
+                continue;
+            uintptr_t want = d->vmaddr_hint - text_vmaddr;
+            CHECK(hoi4_shim_sig_match(text + want, d->sig, d->mask,
+                                      d->window_len));
+            uintptr_t off = 0;
+            size_t n = hoi4_shim_scan_masked(text, text_filesize, d->sig,
+                                            d->mask, d->window_len, &off);
+            if (n != 1 || off != want) {
+                fprintf(stderr,
+                        "FAIL site %s: scan matches=%zu off=0x%lx want=0x%lx\n",
+                        d->name, n, (unsigned long)off, (unsigned long)want);
+                failures++;
+            }
+            checked++;
+        }
+        CHECK(checked == hoi4_shim_site_count());
+        printf("sites/game test: PASS (%d sites against %s)\n", checked, path);
+    }
+
+    munmap((void *)file, (size_t)st.st_size);
+}
+
 static site_override *find(site_override *ov, int n, const char *name) {
     for (int i = 0; i < n; i++) {
         if (strcmp(ov[i].name, name) == 0)
@@ -175,6 +290,7 @@ int main(void) {
     test_scan();
     test_hint();
     test_config();
+    test_game_signatures();
 
     if (failures) {
         fprintf(stderr, "sites test: FAIL (%d)\n", failures);

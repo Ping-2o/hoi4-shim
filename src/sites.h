@@ -48,9 +48,15 @@ enum site_id {
     SITE_XCHG_STATE_2,
     SITE_WORKER_DEC,
     SITE_WORKER_INC,
+    // Peace batching (near-5 hooks; all three or none).
     SITE_PEACE_VFUNC5,
     SITE_THEATRE_BEGIN,
     SITE_THEATRE_END,
+    // Render-throttle layer (near-5 hooks into the per-frame draw path).
+    SITE_RENDER_FRAME,
+    SITE_TICK_HOURLY,
+    SITE_INPUT_MOUSE,
+    SITE_INPUT_KEY,
     SITE_COUNT
 };
 
@@ -58,7 +64,8 @@ typedef enum {
     SITE_LAYER_ZLIB = 1,
     SITE_LAYER_XCHG = 2,
     SITE_LAYER_WORKER = 3,
-    SITE_LAYER_PEACE = 4
+    SITE_LAYER_PEACE = 4,
+    SITE_LAYER_RENDER = 5
 } site_layer;
 
 typedef enum {

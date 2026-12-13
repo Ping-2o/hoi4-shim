@@ -1,0 +1,350 @@
+// Dynamic render frame-skipping.  See render.h for the design and knobs.
+
+#define _DARWIN_C_SOURCE
+
+#include "render.h"
+
+#include "hook.h"
+#include "log.h"
+#include "report.h"
+#include "sites.h"
+
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ---------------------------------------------------------------------------
+// limiter core (pure; shared by the live thunks and the offline test)
+// ---------------------------------------------------------------------------
+
+static uint64_t since_ns(uint64_t now, uint64_t then) {
+    return now >= then ? now - then : 0;
+}
+
+static uint64_t period_ns(uint32_t fps) {
+    return fps ? 1000000000ull / fps : 0;
+}
+
+int hoi4_shim_render_decide(const hoi4_render_policy *p,
+                            const hoi4_render_clock *c,
+                            hoi4_render_decision *out) {
+    if (!p || !c || !out)
+        return -1;
+    memset(out, 0, sizeof *out);
+
+    const uint64_t since_tick = since_ns(c->now_ns, c->last_tick_ns);
+    const uint64_t since_input = since_ns(c->now_ns, c->last_input_ns);
+    const uint64_t since_draw = since_ns(c->now_ns, c->last_draw_ns);
+
+    // A real input event always wins: it must be on screen immediately.
+    // last_input_ns == 0 means no input has happened yet (never a boost at
+    // process start).
+    if (p->input_boost_ms && c->last_input_ns &&
+        since_input <= (uint64_t)p->input_boost_ms * 1000000ull) {
+        out->mode = HOI4_RENDER_MODE_BOOST;
+        out->draw = 1;
+        return 0;
+    }
+
+    // Simulation running: keep the visual rate low.  last_tick_ns == 0 means
+    // the tick hook never fired yet, so time cannot be running.
+    if (c->last_tick_ns &&
+        since_tick < (uint64_t)p->tick_active_ms * 1000000ull) {
+        out->mode = HOI4_RENDER_MODE_ACTIVE;
+        out->target_fps = p->fps_active;
+        out->interval_ns = period_ns(p->fps_active);
+        out->draw = !c->have_drawn || since_draw >= out->interval_ns;
+        return 0;
+    }
+
+    // Paused / slow speed.  Optionally drop to a very low rate once the user
+    // has been idle long enough; any input leaves this mode immediately.
+    if (p->quiet_enabled &&
+        since_input >= (uint64_t)p->quiet_ms * 1000000ull) {
+        out->mode = HOI4_RENDER_MODE_QUIET;
+        out->target_fps = p->fps_quiet;
+        out->interval_ns = period_ns(p->fps_quiet);
+        out->draw = !c->have_drawn || since_draw >= out->interval_ns;
+        return 0;
+    }
+
+    out->mode = HOI4_RENDER_MODE_FULL;
+    out->target_fps = p->fps_full;
+    out->draw = 1;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// live state
+// ---------------------------------------------------------------------------
+
+static hoi4_render_policy g_policy;
+static int g_enabled;
+static int g_stats;
+static int g_rollback_at_exit;
+
+static _Atomic uint64_t g_last_tick_ns;
+static _Atomic uint64_t g_last_input_ns;
+static _Atomic uint64_t g_last_draw_ns;
+static _Atomic int g_have_drawn;
+
+static _Atomic uint64_t g_drawn;
+static _Atomic uint64_t g_skipped;
+static _Atomic uint64_t g_boost;
+static _Atomic uint64_t g_active_draw;
+static _Atomic uint64_t g_active_skip;
+static _Atomic uint64_t g_quiet_draw;
+static _Atomic uint64_t g_quiet_skip;
+static _Atomic uint64_t g_full_draw;
+static _Atomic uint64_t g_tick_calls;
+static _Atomic uint64_t g_input_events;
+
+static const int g_ids[] = {SITE_RENDER_FRAME, SITE_TICK_HOURLY, SITE_INPUT_MOUSE,
+                            SITE_INPUT_KEY};
+enum { SITE_N = sizeof g_ids / sizeof g_ids[0] };
+static int g_installed[SITE_N];
+
+typedef uint64_t (*tramp6)(void *, void *, void *, void *, void *, void *);
+
+static tramp6 g_render_tramp;
+static tramp6 g_tick_tramp;
+static tramp6 g_input_mouse_tramp;
+static tramp6 g_input_key_tramp;
+
+// ---------------------------------------------------------------------------
+// thunks
+//
+// Every thunk keeps the six integer argument registers (and, through musttail,
+// the caller's stack arguments) intact while it stamps or decides, then jumps
+// back into the original prologue in the trampoline.  None of the hooked
+// functions takes floating-point arguments at entry.
+// ---------------------------------------------------------------------------
+
+static int render_should_skip(void) {
+    uint64_t now = hoi4_shim_now_ns();
+    hoi4_render_clock c;
+    c.now_ns = now;
+    c.last_tick_ns = atomic_load_explicit(&g_last_tick_ns, memory_order_relaxed);
+    c.last_input_ns =
+        atomic_load_explicit(&g_last_input_ns, memory_order_relaxed);
+    c.last_draw_ns = atomic_load_explicit(&g_last_draw_ns, memory_order_relaxed);
+    c.have_drawn = atomic_load_explicit(&g_have_drawn, memory_order_relaxed);
+
+    hoi4_render_decision d;
+    if (hoi4_shim_render_decide(&g_policy, &c, &d) != 0)
+        return 0;
+
+    switch (d.mode) {
+    case HOI4_RENDER_MODE_BOOST:
+        atomic_fetch_add_explicit(&g_boost, 1, memory_order_relaxed);
+        break;
+    case HOI4_RENDER_MODE_ACTIVE:
+        atomic_fetch_add_explicit(&g_active_draw, d.draw, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_active_skip, !d.draw, memory_order_relaxed);
+        break;
+    case HOI4_RENDER_MODE_QUIET:
+        atomic_fetch_add_explicit(&g_quiet_draw, d.draw, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_quiet_skip, !d.draw, memory_order_relaxed);
+        break;
+    default:
+        atomic_fetch_add_explicit(&g_full_draw, 1, memory_order_relaxed);
+        break;
+    }
+
+    if (d.draw) {
+        atomic_store_explicit(&g_last_draw_ns, now, memory_order_relaxed);
+        atomic_store_explicit(&g_have_drawn, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_drawn, 1, memory_order_relaxed);
+        return 0;
+    }
+    atomic_fetch_add_explicit(&g_skipped, 1, memory_order_relaxed);
+    return 1;
+}
+
+static uint64_t thunk_render(void *a, void *b, void *c, void *d, void *e,
+                             void *f) {
+    if (g_enabled && render_should_skip())
+        return 0;
+    [[clang::musttail]] return g_render_tramp(a, b, c, d, e, f);
+}
+
+static uint64_t thunk_tick(void *a, void *b, void *c, void *d, void *e,
+                           void *f) {
+    atomic_store_explicit(&g_last_tick_ns, hoi4_shim_now_ns(),
+                          memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_tick_calls, 1, memory_order_relaxed);
+    [[clang::musttail]] return g_tick_tramp(a, b, c, d, e, f);
+}
+
+static uint64_t thunk_input_mouse(void *a, void *b, void *c, void *d, void *e,
+                                  void *f) {
+    atomic_store_explicit(&g_last_input_ns, hoi4_shim_now_ns(),
+                          memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    [[clang::musttail]] return g_input_mouse_tramp(a, b, c, d, e, f);
+}
+
+static uint64_t thunk_input_key(void *a, void *b, void *c, void *d, void *e,
+                                void *f) {
+    atomic_store_explicit(&g_last_input_ns, hoi4_shim_now_ns(),
+                          memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    [[clang::musttail]] return g_input_key_tramp(a, b, c, d, e, f);
+}
+
+// ---------------------------------------------------------------------------
+// configuration / installation
+// ---------------------------------------------------------------------------
+
+static uint32_t env_u32(const char *name, uint32_t def) {
+    const char *e = getenv(name);
+    if (!e || !*e)
+        return def;
+    char *end = NULL;
+    unsigned long v = strtoul(e, &end, 0);
+    if (end == e || v > 0xfffffffful)
+        return def;
+    return (uint32_t)v;
+}
+
+static int env_flag(const char *name, int def) {
+    const char *e = getenv(name);
+    return e && *e ? atoi(e) != 0 : def;
+}
+
+static int install_one(int idx, void *thunk, tramp6 *slot) {
+    int id = g_ids[idx];
+    hoi4_shim_sites_set_thunk(id, thunk);
+    int r = hoi4_shim_near_hook_install(id);
+    if (r != 0) {
+        hoi4_log(HOI4_LOG_WARN, "render: %s: not installed (%d), staying native",
+                 hoi4_shim_site(id)->name, r);
+        return -1;
+    }
+    *slot = (tramp6)hoi4_shim_near_hook_original(id);
+    if (!*slot) {
+        hoi4_shim_near_hook_uninstall(id);
+        hoi4_log(HOI4_LOG_WARN, "render: %s: no trampoline, staying native",
+                 hoi4_shim_site(id)->name);
+        return -1;
+    }
+    g_installed[idx] = 1;
+    return 0;
+}
+
+void hoi4_shim_render_rollback(void) {
+    for (int i = SITE_N - 1; i >= 0; i--) {
+        if (!g_installed[i])
+            continue;
+        hoi4_shim_near_hook_uninstall(g_ids[i]);
+        g_installed[i] = 0;
+    }
+    g_render_tramp = NULL;
+    g_tick_tramp = NULL;
+    g_input_mouse_tramp = NULL;
+    g_input_key_tramp = NULL;
+}
+
+__attribute__((constructor)) static void render_init(void) {
+    g_policy.tick_active_ms = env_u32("HOI4_SHIM_RENDER_TICK_MS", 80);
+    g_policy.input_boost_ms = env_u32("HOI4_SHIM_RENDER_INPUT_MS", 100);
+    g_policy.quiet_ms = env_u32("HOI4_SHIM_RENDER_QUIET_MS", 2000);
+    g_policy.fps_active = env_u32("HOI4_SHIM_RENDER_FPS", 30);
+    g_policy.fps_quiet = env_u32("HOI4_SHIM_RENDER_QUIET_FPS", 15);
+    g_policy.fps_full = 60;
+    g_policy.quiet_enabled = env_flag("HOI4_SHIM_RENDER_QUIET", 0);
+    g_stats = env_flag("HOI4_SHIM_RENDER_STATS", 0);
+    g_rollback_at_exit = env_flag("HOI4_SHIM_RENDER_ROLLBACK", 0);
+
+    const char *e = getenv("HOI4_SHIM_PATCH_RENDER");
+    g_enabled = e && *e ? atoi(e) != 0 : 1;
+
+    hoi4_shim_sites_init();
+    // The thunks are assigned even when the layer is disabled: the offline
+    // hook test installs a synthetic render site itself.
+    hoi4_shim_sites_set_thunk(SITE_RENDER_FRAME, (void *)thunk_render);
+    hoi4_shim_sites_set_thunk(SITE_TICK_HOURLY, (void *)thunk_tick);
+    hoi4_shim_sites_set_thunk(SITE_INPUT_MOUSE, (void *)thunk_input_mouse);
+    hoi4_shim_sites_set_thunk(SITE_INPUT_KEY, (void *)thunk_input_key);
+    if (!g_enabled) {
+        hoi4_log(HOI4_LOG_INFO, "render: disabled by HOI4_SHIM_PATCH_RENDER");
+        return;
+    }
+
+    int ok = 0;
+    ok += install_one(0, (void *)thunk_render, &g_render_tramp) == 0;
+    ok += install_one(1, (void *)thunk_tick, &g_tick_tramp) == 0;
+    ok += install_one(2, (void *)thunk_input_mouse, &g_input_mouse_tramp) == 0;
+    ok += install_one(3, (void *)thunk_input_key, &g_input_key_tramp) == 0;
+
+    hoi4_log(HOI4_LOG_INFO,
+             "render: %d/%d hooks installed (active<=%u ms cap=%u fps, "
+             "input<=%u ms boost, quiet=%d/%u ms cap=%u fps)",
+             ok, SITE_N, g_policy.tick_active_ms, g_policy.fps_active,
+             g_policy.input_boost_ms, g_policy.quiet_enabled,
+             g_policy.quiet_ms, g_policy.fps_quiet);
+}
+
+__attribute__((destructor)) static void render_fini(void) {
+    if (g_stats) {
+        fprintf(stderr,
+                "[hoi4-shim] render: drawn=%llu skipped=%llu boost=%llu "
+                "active=%llu/%llu quiet=%llu/%llu full=%llu ticks=%llu "
+                "input=%llu\n",
+                (unsigned long long)g_drawn, (unsigned long long)g_skipped,
+                (unsigned long long)g_boost, (unsigned long long)g_active_draw,
+                (unsigned long long)g_active_skip,
+                (unsigned long long)g_quiet_draw,
+                (unsigned long long)g_quiet_skip,
+                (unsigned long long)g_full_draw,
+                (unsigned long long)g_tick_calls,
+                (unsigned long long)g_input_events);
+    }
+    if (g_rollback_at_exit)
+        hoi4_shim_render_rollback();
+}
+
+void hoi4_shim_report_render(FILE *f) {
+    fprintf(f,
+            "render:  drawn=%llu skipped=%llu boost=%llu active=%llu/%llu "
+            "quiet=%llu/%llu full=%llu ticks=%llu input=%llu\n",
+            (unsigned long long)g_drawn, (unsigned long long)g_skipped,
+            (unsigned long long)g_boost, (unsigned long long)g_active_draw,
+            (unsigned long long)g_active_skip, (unsigned long long)g_quiet_draw,
+            (unsigned long long)g_quiet_skip, (unsigned long long)g_full_draw,
+            (unsigned long long)g_tick_calls,
+            (unsigned long long)g_input_events);
+}
+
+// ---------------------------------------------------------------------------
+// offline test glue (exported for test_hook)
+// ---------------------------------------------------------------------------
+
+// Bind the render thunk to the trampoline of a hook installed by
+// hoi4_shim_test_hook().
+void hoi4_shim_test_render_bind(void) {
+    g_render_tramp = (tramp6)hoi4_shim_near_hook_original(SITE_RENDER_FRAME);
+}
+
+// mode 0: fresh clock (draw), 1: active and just drew (skip),
+// 2: input just happened (boost/draw).
+void hoi4_shim_test_render_force(int mode) {
+    uint64_t now = hoi4_shim_now_ns();
+    if (mode == 1) {
+        atomic_store(&g_last_tick_ns, now);
+        atomic_store(&g_last_draw_ns, now);
+        atomic_store(&g_have_drawn, 1);
+    } else if (mode == 2) {
+        atomic_store(&g_last_tick_ns, now);
+        atomic_store(&g_last_input_ns, now);
+        atomic_store(&g_last_draw_ns, now);
+        atomic_store(&g_have_drawn, 1);
+    } else {
+        atomic_store(&g_last_tick_ns, 0);
+        atomic_store(&g_last_input_ns, 0);
+        atomic_store(&g_last_draw_ns, 0);
+        atomic_store(&g_have_drawn, 0);
+    }
+}

@@ -18,6 +18,7 @@ code untouched) when the running game build does not match.
 | mimalloc | Installs the mimalloc malloc zone and wraps its entry points | Faster allocation, and foreign pointers are forwarded to their owning zone |
 | xchg patch | Rewrites two `xchg` state-release stores to plain `mov` stores | On x86_64 TSO a `mov` store is already a release store; `xchg` is a locked operation |
 | worker patch | Removes the mutex-protected `lock inc/dec` reference transfer in `CTaskThread::Run` | The consumer can take the queue slot's reference directly; two locked ops per task become none |
+| render throttle | Caps the visual frame rate while the simulation is running (30 FPS), boosts on input, keeps full rate when paused; optional 15 FPS quiet mode | The render stage costs ~28% of the main thread at speed 5; skipping half its frames removes about half of that without touching input or audio |
 
 ## Quick start (end user)
 
@@ -99,6 +100,10 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_PATCH_XCHG=0` | `1` | Disable the xchg patches |
 | `HOI4_SHIM_PATCH_WORKER=0` | `1` | Disable the worker ref-transfer patches |
 | `HOI4_SHIM_PATCH_PEACE=1` | `0` | Enable peace-conference batching (needs the replay test) |
+| `HOI4_SHIM_PATCH_RENDER=0` | `1` | Disable the render throttle |
+| `HOI4_SHIM_RENDER_FPS` | `30` | Render cap while the simulation runs |
+| `HOI4_SHIM_RENDER_QUIET=1` | off | Drop to 15 FPS after 2 s idle when paused |
+| `HOI4_SHIM_RENDER_STATS=1` | off | Render-throttle counters |
 | `HOI4_SHIM_MIMALLOC=0` | `1` | Do not install the mimalloc zone |
 | `HOI4_SHIM_SITES_INI=PATH` | user config | Use another sites.ini |
 | `HOI4_SHIM_LOG_LEVEL=...` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
@@ -182,4 +187,6 @@ make fmt        # clang-format when available
 
 Vendored dependencies live in `third_party/` (zlib-ng, mimalloc).  See
 [docs/DEVELOPING.md](docs/DEVELOPING.md) for the architecture, the Rosetta
-gotchas and the test layout.
+gotchas and the test layout, and
+[docs/render-throttle.md](docs/render-throttle.md) for the render throttle's
+anchors, safety analysis and A/B check.

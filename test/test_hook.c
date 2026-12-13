@@ -6,6 +6,7 @@
 // call that was not redirected is caught.
 
 #include "hook.h"
+#include "render.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -22,6 +23,8 @@ unsigned long test_crc32(unsigned long, const unsigned char *, unsigned int);
 unsigned long test_adler32(unsigned long, const unsigned char *, unsigned int);
 int test_deflate_reset_keep(z_stream *);
 int test_inflate_reset(z_stream *);
+// render-hook target with a sentinel body (test_stubs.S)
+int test_render_stub(void);
 
 static int fake_calls[HZ_HOOK_COUNT];
 
@@ -210,6 +213,22 @@ int main(void) {
     // 6. No fake body may have run after the hooks were installed.
     for (int i = 0; i < HZ_HOOK_COUNT; i++)
         CHECK(fake_calls[i] == snapshot[i]);
+
+    // 7. Render hook: a synthetic CInGameIdler::Render target.  The draw path
+    //    must run the relocated prologue and the body; the skip path (recent
+    //    tick + just drew) must return early without entering the body.
+    hoi4_shim_test_render_force(0);
+    unsigned char rpro[8];
+    memcpy(rpro, (void *)test_render_stub, sizeof rpro);
+    r = hoi4_shim_test_hook(SITE_RENDER_FRAME, (void *)test_render_stub, rpro,
+                            sizeof rpro, 8);
+    CHECK(r == 0);
+    hoi4_shim_test_render_bind();
+    CHECK(test_render_stub() == 0x1234); // full rate: body runs
+    hoi4_shim_test_render_force(1);
+    CHECK(test_render_stub() == 0); // active cap, drew 0 ms ago: skipped
+    hoi4_shim_test_render_force(2);
+    CHECK(test_render_stub() == 0x1234); // input boost: body runs
 
     if (failures) {
         fprintf(stderr, "hook test: FAIL (%d)\n", failures);
