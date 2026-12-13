@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+* Added `docs/peace-conference.md`: call-graph analysis of
+  `CPeaceConference::vFunc_5` (`0x101248200`), the 1.17 theatre rebuild
+  bundle (`0x100a674b0` / `0x100a67540`), and a proposed coalescing hook
+  design with its replay test.  No runtime behavior changed and no patch was
+  added, because no deferral could be proven safe statically.
+
 ## 1.1.0 - 2026-12-13
 
 Packaging, diagnostics and developer experience.
