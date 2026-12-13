@@ -235,6 +235,7 @@ test: all testfile test_settings
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_swizzle
 	DYLD_INSERT_LIBRARIES=$(PWD)/test_render_init_guard.dylib:$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_PATCH_RENDER=1 ./test_render_init
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_qos ./libtbb-fake.dylib
+	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_P_CORES=4 ./test_qos ./libtbb-fake.dylib 4
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_P_CORES=2 ./test_qos ./libtbb-fake.dylib 2
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_QOS=0 ./test_qos ./libtbb-fake.dylib
 	@tmp=$$(mktemp -d); \

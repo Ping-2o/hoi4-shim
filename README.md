@@ -238,17 +238,28 @@ On Apple Silicon the shim splits work between the performance and efficiency
 clusters with macOS QoS classes:
 
 * the main thread runs at `USER_INTERACTIVE`;
-* the first `P-core count - 1` TBB workers run at `USER_INITIATED`, so the main
-  thread plus those workers exactly fill the P cluster;
+* up to `P-core count - 1` live TBB workers run at `USER_INITIATED`, so the
+  main thread plus those workers exactly fill the P cluster;
 * audio (FMOD), network, the Steam overlay, background I/O, engine background
-  tasks, and any TBB worker beyond that budget run at `UTILITY`, which macOS
-  prefers to schedule on the E cluster.
+  tasks, and any TBB worker that finds no free slot run at `UTILITY`, which
+  macOS prefers to schedule on the E cluster.
 
 The P-core budget is `hw.perflevel0.physicalcpu`, the same count the CPU clamp
 uses.  `HOI4_SHIM_P_CORES=N` overrides it for testing and `HOI4_SHIM_QOS=0`
-disables the layer.  The `qos:` line in `last-run.txt` reports `p_budget`,
-`main_qos`, `workers_promoted`, `workers_capped` and `background_demoted`; a
-healthy launch has `1 + workers_promoted == p_budget` and `workers_capped == 0`.
+disables the layer.
+
+TBB creates and retires workers across phases (startup, menu, save load), so a
+P slot is held only while a worker is alive and is returned when it exits.  A
+later worker can then take it; the budget is not spent once at startup.  The
+`qos:` line in `last-run.txt` reports `p_budget`, `main_qos`, `live_promoted`,
+`peak_promoted`, `promotions_total`, `capped_total`, `tbb_workers_created` and
+`background_demoted`.
+
+A healthy launch has `peak_promoted <= p_budget - 1`, `live_promoted` at or
+below that peak (3 on a 4-P-core machine, or 0 at exit if TBB already tore its
+pool down), and `capped_total == 0` unless TBB genuinely had more workers
+alive at once than the P budget allows.  `promotions_total` grows with worker
+churn and can exceed the budget; that is expected.
 
 ---
 
@@ -371,9 +382,11 @@ the game.
 * `test_sites` - masked scanner, `sites.ini` parser/merge, UUID rescan.
 * `test_peace` - peace TLS bookkeeping, prologue windows, patch bytes.
 * `test_render` - limiter core with a fake clock and the shared input stamp.
-* `test_qos` - QoS decision table for P budgets 1/2/4/8 and live pthread QoS
-  read-back through the interposer (also run with `HOI4_SHIM_P_CORES=2` and
-  `HOI4_SHIM_QOS=0`).
+* `test_qos` - QoS decision table plus live pthread QoS read-back through the
+  interposer: TBB churn (a second wave still promotes after the first exits),
+  concurrent oversubscription (only `p_budget - 1` promoted, the rest capped)
+  and `HOI4_SHIM_QOS=0` pass-through (also run with `HOI4_SHIM_P_CORES=4` and
+  `2`).
 * `test_swizzle` - `method_exchangeImplementations` on a dummy ObjC class.
 * `test_render_init` - loads the shim with the render layer enabled into a
   process that links no AppKit; a guard dylib aborts on any `NSApplication`

@@ -90,19 +90,33 @@ thread is raised to `USER_INTERACTIVE` in the constructor.
 and `test_qos`:
 
 * main -> `USER_INTERACTIVE`
-* TBB worker with ordinal `< p_budget - 1` -> `USER_INITIATED` (promoted)
-* any other TBB worker -> `UTILITY` (capped)
+* TBB worker that holds a P slot -> `USER_INITIATED` (promoted)
+* TBB worker without a slot -> `UTILITY` (capped)
 * background -> `UTILITY`
 
 The budget is `hw.perflevel0.physicalcpu` (or `HOI4_SHIM_P_CORES`), so the main
-thread plus the promoted workers exactly fill the P cluster.  Promotion order
-is a single atomic counter.  The `qos:` report line carries `p_budget`,
-`main_qos`, `workers_promoted`, `workers_capped` and `background_demoted`;
-`1 + workers_promoted == p_budget` and `workers_capped == 0` is the healthy
-case on a machine where the CPU clamp already sizes TBB to the P cores.
-`test_qos` checks the decision table for budgets 1/2/4/8, then creates real
-pthreads through the shim and reads the assigned class back with
+thread plus the promoted workers exactly fill the P cluster.
+
+Promotion is a live slot pool, not a monotonic counter.  `free_slots` starts at
+`p_budget - 1` and a TBB worker takes one with CAS; `live_promoted` and
+`peak_promoted` track the holders.  The thread registers a `pthread_key_t`
+whose destructor returns the slot when it exits, so TBB's create/retire churn
+across startup, menu and save load reuses the same budget.  `_Thread_local
+tls_has_slot` makes a repeated acquire on an already-promoted thread
+zero-atomic.  A worker that finds no free slot is set to `UTILITY` once (TLS
+guarded) and counted in `capped_total`; it cannot promote later because it has
+already run.
+
+The `qos:` report line carries `p_budget`, `main_qos`, `live_promoted`,
+`peak_promoted`, `promotions_total`, `capped_total`, `tbb_workers_created` and
+`background_demoted`.  The healthy case is `peak_promoted <= p_budget - 1` and
+`capped_total == 0` unless TBB genuinely had more workers alive at once than
+the budget allows; `live_promoted` is 0 at exit when TBB has torn its pool
+down.  `test_qos` checks the decision table, then creates real pthreads
+through the shim and reads the assigned class back with
 `pthread_get_qos_class_np` (a `libtbb-fake.dylib` makes the TBB path testable).
+It covers TBB churn (two waves), concurrent oversubscription, and the
+`HOI4_SHIM_QOS=0` pass-through.
 
 ## Site resolution
 
