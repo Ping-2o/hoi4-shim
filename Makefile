@@ -31,7 +31,7 @@ SETTINGS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-ve
 
 .PHONY: all test dist doctor clean fmt zlib-ng mimalloc settings test_settings
 
-all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle test_render_init test_render_init_guard.dylib
+all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle test_render_init test_render_init_guard.dylib test_qos libtbb-fake.dylib
 
 # Fetch zlib-ng only if it is not already vendored under third_party/.
 $(ZNG_DIR)/CMakeLists.txt:
@@ -118,13 +118,16 @@ $(OBJ)/log.o: src/log.c src/log.h | $(OBJ)
 $(OBJ)/report.o: src/report.c src/report.h src/sites.h src/version.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -c -o $@ $<
 
+$(OBJ)/qos.o: src/qos.c src/qos.h src/log.h src/report.h | $(OBJ)
+	$(CC) -arch $(ARCH) $(CFLAGS) -c -o $@ $<
+
 $(OBJ)/doctor.o: tools/doctor.c src/sites.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -Isrc -c -o $@ $<
 
-shim.dylib: $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/render.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB) src/exports.txt
+shim.dylib: $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/render.o $(OBJ)/log.o $(OBJ)/report.o $(OBJ)/qos.o $(ZNG_LIB) $(MIM_LIB) src/exports.txt
 	$(CC) -arch $(ARCH) $(LDFLAGS) -mmacosx-version-min=10.13 \
 	  -Wl,-exported_symbols_list,src/exports.txt \
-	  -o $@ $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/render.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB) -lobjc
+	  -o $@ $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/render.o $(OBJ)/log.o $(OBJ)/report.o $(OBJ)/qos.o $(ZNG_LIB) $(MIM_LIB) -lobjc
 
 # Offline support tool: links only the site table, the masked matcher and the
 # logger (no zlib-ng/mimalloc, no runtime hooks).
@@ -204,6 +207,19 @@ test_render_init_guard.dylib: test/test_render_init_guard.m
 	$(CC) -arch $(ARCH) -O1 -Wall -dynamiclib -mmacosx-version-min=10.13 \
 	  -o $@ test/test_render_init_guard.m -lobjc
 
+# QoS classification/budget state machine (pure, resolved from the shim) plus
+# real pthreads created through the injected interposer.
+test_qos: test/test_qos.c src/qos.h libtbb-fake.dylib
+	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
+	  -o $@ test/test_qos.c -Wl,-undefined,dynamic_lookup
+
+# A dylib whose image path contains "libtbb", so dladdr classifies threads it
+# creates as TBB workers without the real TBB library.
+libtbb-fake.dylib: test/libtbb_fake.c
+	$(CC) -arch $(ARCH) -O1 -Wall -fno-optimize-sibling-calls -dynamiclib \
+	  -mmacosx-version-min=10.13 \
+	  -install_name @rpath/libtbb-fake.dylib -o $@ test/libtbb_fake.c
+
 testfile:
 	@echo hello > $@
 
@@ -218,6 +234,9 @@ test: all testfile test_settings
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_PATCH_RENDER=0 ./test_render
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_swizzle
 	DYLD_INSERT_LIBRARIES=$(PWD)/test_render_init_guard.dylib:$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_PATCH_RENDER=1 ./test_render_init
+	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_qos ./libtbb-fake.dylib
+	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_P_CORES=2 ./test_qos ./libtbb-fake.dylib 2
+	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_QOS=0 ./test_qos ./libtbb-fake.dylib
 	@tmp=$$(mktemp -d); \
 	HOME=$$tmp HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=1 HOI4_SHIM_STATS=1 \
 	  HOI4_SHIM_LOG_LEVEL=debug \
@@ -251,5 +270,5 @@ fmt:
 	fi
 
 clean:
-	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle test_render_init test_render_init_guard.dylib testfile
+	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle test_render_init test_render_init_guard.dylib test_qos libtbb-fake.dylib testfile
 	rm -rf $(OBJ) $(DIST)

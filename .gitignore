@@ -16,6 +16,7 @@ test_peace
 test_render
 test_swizzle
 test_render_init
+test_qos
 testfile
 
 # fetched third-party sources (Makefile re-fetches them)

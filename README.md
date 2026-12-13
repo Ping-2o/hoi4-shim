@@ -168,6 +168,8 @@ GAME_APP=/Applications/hoi4.app
 # HOI4_SHIM_MIMALLOC=1
 # HOI4_SHIM_STAT=1
 # HOI4_SHIM_CPUS=4
+# HOI4_SHIM_QOS=1
+# HOI4_SHIM_P_CORES=4
 ```
 
 The shipped template lists every knob commented out with its default.
@@ -199,6 +201,8 @@ group is skipped so native zlib state can never meet zlib-ng state.
 |---|---|---|
 | `HOI4_SHIM_STAT=0` | `1` | Disable the stat cache |
 | `HOI4_SHIM_CPUS=N` | P-core count | Override the CPU clamp |
+| `HOI4_SHIM_QOS=0` | `1` | Disable P/E-core QoS pinning |
+| `HOI4_SHIM_P_CORES=N` | P-core count | Override the QoS P-core budget (testing) |
 | `HOI4_SHIM_CACHE_ANY=1` | off | Cache every path (test only) |
 | `HOI4_SHIM_ZLIB=0` | `1` | Disable the zlib layer |
 | `HOI4_SHIM_PATCH_XCHG=0` | `1` | Disable the xchg patches |
@@ -227,6 +231,24 @@ group is skipped so native zlib state can never meet zlib-ng state.
 | `HOI4_SHIM_MIMALLOC_STATS=1` | off | mimalloc counters and heap stats |
 | `HOI4_SHIM_PATCH_STATS=1` | off | Per-site patch counters |
 | `HOI4_SHIM_PEACE_STATS=1` | off | Peace-layer counters |
+
+### P/E-core QoS pinning
+
+On Apple Silicon the shim splits work between the performance and efficiency
+clusters with macOS QoS classes:
+
+* the main thread runs at `USER_INTERACTIVE`;
+* the first `P-core count - 1` TBB workers run at `USER_INITIATED`, so the main
+  thread plus those workers exactly fill the P cluster;
+* audio (FMOD), network, the Steam overlay, background I/O, engine background
+  tasks, and any TBB worker beyond that budget run at `UTILITY`, which macOS
+  prefers to schedule on the E cluster.
+
+The P-core budget is `hw.perflevel0.physicalcpu`, the same count the CPU clamp
+uses.  `HOI4_SHIM_P_CORES=N` overrides it for testing and `HOI4_SHIM_QOS=0`
+disables the layer.  The `qos:` line in `last-run.txt` reports `p_budget`,
+`main_qos`, `workers_promoted`, `workers_capped` and `background_demoted`; a
+healthy launch has `1 + workers_promoted == p_budget` and `workers_capped == 0`.
 
 ---
 
@@ -349,6 +371,9 @@ the game.
 * `test_sites` - masked scanner, `sites.ini` parser/merge, UUID rescan.
 * `test_peace` - peace TLS bookkeeping, prologue windows, patch bytes.
 * `test_render` - limiter core with a fake clock and the shared input stamp.
+* `test_qos` - QoS decision table for P budgets 1/2/4/8 and live pthread QoS
+  read-back through the interposer (also run with `HOI4_SHIM_P_CORES=2` and
+  `HOI4_SHIM_QOS=0`).
 * `test_swizzle` - `method_exchangeImplementations` on a dummy ObjC class.
 * `test_render_init` - loads the shim with the render layer enabled into a
   process that links no AppKit; a guard dylib aborts on any `NSApplication`

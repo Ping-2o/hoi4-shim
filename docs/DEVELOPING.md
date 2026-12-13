@@ -28,6 +28,8 @@ src/
   sites.h      site descriptors, resolution states, public helpers
   hook.h       zlib hook ids + exported test entry points
   patch.h      patch layer API
+  render.c/.h  render throttle, input classification, ObjC swizzle
+  qos.c/.h     P/E-core QoS pinning (pthread_create interposer, budget state)
   log.c/.h     leveled logging (stderr + rotating file)
   report.c/.h  end-of-run summary (last-run.txt / HOI4_SHIM_STATS)
   version.h    shim version string
@@ -41,6 +43,9 @@ test/
   test_patch.c xchg -> mov semantics and refusal paths
   test_sites.c masked scanner + sites.ini parser
   test_peace.c peace TLS bookkeeping, prologue windows, patch bytes
+  test_render.c limiter core with a fake clock
+  test_qos.c   QoS decision table + live pthread QoS read-back;
+               libtbb_fake.c builds a libtbb-named dylib for classification
 packaging/     launcher app, install/uninstall, QUICKSTART, config templates
 ```
 
@@ -58,6 +63,11 @@ Every layer is a `__attribute__((constructor))` in the dylib:
    byte patches.
 6. `peace_init` resolves the three peace sites and, only when
    `HOI4_SHIM_PATCH_PEACE=1`, installs the batching hooks (all-or-nothing).
+7. `qos_init` reads the P-core budget, raises the main thread to
+   `USER_INTERACTIVE` and enables the `pthread_create` interposer (the
+   interposer itself passes through until this point).  It is linked last so
+   the stat-cache locks already exist when it logs; every constructor still
+   runs before the game creates a thread.
 
 `hoi4_shim_sites_init()` is idempotent and must stay callable from any
 constructor: it loads the config, reads the fingerprint, resolves every site,
@@ -67,6 +77,32 @@ At exit, each layer's destructor prints its optional per-layer stats
 (`*_STATS`), and `report_finish` writes the summary.  Destructor order does not
 matter for the summary because it only reads counters that live in static
 storage.
+
+## QoS pinning
+
+`qos.c` interposes `pthread_create` (same `__DATA,__interpose` pattern as
+`alloc.c`; the original comes from the replacee slot, never `dlsym`).  The
+caller is classified with `dladdr(__builtin_return_address(0))`: an image path
+containing `libtbb` is a TBB worker, everything else is background.  The main
+thread is raised to `USER_INTERACTIVE` in the constructor.
+
+`hoi4_shim_qos_decide()` is the pure state machine shared by the live wrapper
+and `test_qos`:
+
+* main -> `USER_INTERACTIVE`
+* TBB worker with ordinal `< p_budget - 1` -> `USER_INITIATED` (promoted)
+* any other TBB worker -> `UTILITY` (capped)
+* background -> `UTILITY`
+
+The budget is `hw.perflevel0.physicalcpu` (or `HOI4_SHIM_P_CORES`), so the main
+thread plus the promoted workers exactly fill the P cluster.  Promotion order
+is a single atomic counter.  The `qos:` report line carries `p_budget`,
+`main_qos`, `workers_promoted`, `workers_capped` and `background_demoted`;
+`1 + workers_promoted == p_budget` and `workers_capped == 0` is the healthy
+case on a machine where the CPU clamp already sizes TBB to the P cores.
+`test_qos` checks the decision table for budgets 1/2/4/8, then creates real
+pthreads through the shim and reads the assigned class back with
+`pthread_get_qos_class_np` (a `libtbb-fake.dylib` makes the TBB path testable).
 
 ## Site resolution
 

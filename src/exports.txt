@@ -26,3 +26,5 @@ _hoi4_shim_swizzle_exchange
 _hoi4_shim_swizzle_restore
 _hoi4_shim_decode_call_rel32
 _hoi4_shim_test_peace_rel32
+_hoi4_shim_qos_decide
+_hoi4_shim_test_qos_counters
