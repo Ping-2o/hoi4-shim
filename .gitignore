@@ -12,6 +12,7 @@ test_hook
 test_alloc
 test_patch
 test_sites
+test_render
 testfile
 
 # fetched third-party sources (Makefile re-fetches them)

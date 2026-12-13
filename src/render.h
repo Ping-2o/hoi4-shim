@@ -1,0 +1,95 @@
+// Dynamic render frame-skipping for hoi4-shim.
+//
+// The render stage of CInGameIdler (vtable slot 31, 0x100678f00 in the 1.17
+// build) draws one visual frame.  It sits above the 2D UI tree and every GL
+// submit, and it is called once per frame from CInGameIdler::Idle.  The Cocoa
+// event pump and the SDL audio callback are outside it, so returning early
+// from it never blocks input or audio.
+//
+// The throttle only reacts to what the game itself does:
+//   * a hook on the hourly simulation tick stamps g_last_tick_ns.  A tick in
+//     the last 80 ms means time is running.
+//   * hooks on SDL's Cocoa mouse/key translation stamp g_last_input_ns on any
+//     real user input.
+// No speed/pause memory is read.
+//
+// Modes (HOI4_SHIM_PATCH_RENDER=1):
+//   active   (tick < 80 ms ago)          cap at 30 FPS
+//   input    (input < 100 ms ago)        draw immediately, ignores every cap
+//   quiet    (optional, paused 2 s)      cap at 15 FPS
+//   full     (paused / speed 1-3)        no cap (draw every frame)
+//
+// Env:
+//   HOI4_SHIM_PATCH_RENDER=0|1        enable/disable the layer (default 1)
+//   HOI4_SHIM_RENDER_FPS             active cap (default 30)
+//   HOI4_SHIM_RENDER_QUIET_FPS       quiet cap (default 15)
+//   HOI4_SHIM_RENDER_TICK_MS         tick-active window (default 80)
+//   HOI4_SHIM_RENDER_INPUT_MS        input boost window (default 100)
+//   HOI4_SHIM_RENDER_QUIET=0|1       enable quiet mode (default 0)
+//   HOI4_SHIM_RENDER_QUIET_MS        idle time before quiet (default 2000)
+//   HOI4_SHIM_RENDER_ROLLBACK=1      restore hook bytes at exit
+//   HOI4_SHIM_RENDER_STATS=1        print counters at exit
+
+#ifndef HOI4_SHIM_RENDER_H
+#define HOI4_SHIM_RENDER_H
+
+#include <stdint.h>
+#include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    HOI4_RENDER_MODE_ACTIVE = 0,
+    HOI4_RENDER_MODE_BOOST,
+    HOI4_RENDER_MODE_QUIET,
+    HOI4_RENDER_MODE_FULL
+} hoi4_render_mode;
+
+typedef struct {
+    uint32_t tick_active_ms; // recent tick => simulation is running
+    uint32_t input_boost_ms; // recent input => always draw
+    uint32_t quiet_ms;       // idle time before quiet mode
+    uint32_t fps_active;     // cap while running
+    uint32_t fps_quiet;      // cap while quiet
+    uint32_t fps_full;       // nominal rate when paused
+    int quiet_enabled;
+} hoi4_render_policy;
+
+typedef struct {
+    uint64_t now_ns;
+    uint64_t last_tick_ns;
+    uint64_t last_input_ns;
+    uint64_t last_draw_ns;
+    int have_drawn;
+} hoi4_render_clock;
+
+typedef struct {
+    int draw;             // 1 draw this frame, 0 skip it
+    hoi4_render_mode mode;
+    uint32_t target_fps;  // 0 = uncapped
+    uint64_t interval_ns; // skip threshold for this mode
+} hoi4_render_decision;
+
+// Pure limiter step.  Exported so the offline test can drive it with a fake
+// clock; the live thunks call the same function.
+int hoi4_shim_render_decide(const hoi4_render_policy *policy,
+                            const hoi4_render_clock *clk,
+                            hoi4_render_decision *out);
+
+// Per-layer run-summary section.
+void hoi4_shim_report_render(FILE *f);
+
+// Restore the original bytes of every installed render hook.
+void hoi4_shim_render_rollback(void);
+
+// Offline test glue (exported from shim.dylib; used by test_hook).
+void hoi4_shim_test_render_bind(void);
+void hoi4_shim_test_render_force(int mode);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // HOI4_SHIM_RENDER_H

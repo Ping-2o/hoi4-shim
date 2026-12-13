@@ -75,7 +75,7 @@ typedef struct {
     _Atomic uint64_t native_fallbacks;
 } zhook;
 
-static zhook g_hooks[HZ_HOOK_COUNT];
+static zhook g_hooks[SITE_COUNT];
 
 // Native entry points reached through the trampolines (untracked streams).
 static fn_inflate native_inflate;
@@ -437,7 +437,7 @@ int hoi4_shim_patch_text_seq(void *target, const unsigned char *expect,
 static int install_hook(int id, void *target, const unsigned char *expect,
                         const unsigned char *mask, size_t expect_len,
                         size_t copy_len, int need_trampoline) {
-    if (id < 0 || id >= HZ_HOOK_COUNT)
+    if (id < 0 || id >= SITE_COUNT)
         return -1;
     zhook *h = &g_hooks[id];
     const site_desc *d = hoi4_shim_site(id);
@@ -591,11 +591,39 @@ static void install_production(void) {
 
 int hoi4_shim_test_hook(int which, void *target, const unsigned char *expect,
                        size_t expect_len, size_t copy_len) {
-    if (which < 0 || which >= HZ_HOOK_COUNT)
+    if (which < 0 || which >= SITE_COUNT)
         return -1;
     const site_desc *d = hoi4_shim_site(which);
     return install_hook(which, target, expect, NULL, expect_len, copy_len,
                         d ? d->need_trampoline : 0);
+}
+
+// ---------------------------------------------------------------------------
+// generic near-5 installation for non-zlib layers (used by render.c)
+// ---------------------------------------------------------------------------
+
+int hoi4_shim_near_hook_install(int id) {
+    const site_desc *d = hoi4_shim_site(id);
+    const site_resolution *res = hoi4_shim_site_resolution(id);
+    if (!d || !res || !hoi4_shim_site_is_resolved(id))
+        return -1;
+    return install_hook(id, res->target, d->sig, d->mask, d->window_len,
+                        d->copy_len, d->need_trampoline);
+}
+
+void *hoi4_shim_near_hook_original(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return NULL;
+    return g_hooks[id].trampoline;
+}
+
+int hoi4_shim_near_hook_uninstall(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return -1;
+    if (g_hooks[id].state != 1 || !g_hooks[id].target)
+        return -1;
+    unhook(&g_hooks[id]);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------

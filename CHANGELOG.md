@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+Render throttle (`HOI4_SHIM_PATCH_RENDER`, default on).
+
+* Added four near-5 hook sites: `RENDER_FRAME` (`CInGameIdler::Render`,
+  `0x100678f00`), `TICK_HOURLY` (`0x1006b8740`), `INPUT_MOUSE`
+  (`0x102517d40`) and `INPUT_KEY` (`0x102514c70`), with masked signatures
+  verified unique against the 1.17 binary.
+* Caps the visual frame rate at 30 FPS while the simulation is running
+  (detected from the hourly tick, not from speed/pause memory), boosts
+  immediately on mouse/key input, keeps full rate when paused or at speed 1-3,
+  and offers an optional 15 FPS quiet mode after 2 s of idle.
+* Added `hoi4_shim_render_decide` (pure limiter core), per-mode telemetry,
+  `HOI4_SHIM_RENDER_*` knobs, run-summary counters and rollback.
+* Added `test_render` (fake-clock limiter test), a render-hook case in
+  `test_hook`, and a real-binary signature check in `test_sites`.
+
 ## 1.1.0 - 2026-12-13
 
 Packaging, diagnostics and developer experience.
