@@ -1,7 +1,7 @@
-# Render throttle (dynamic frame skipping)
+# Render throttle (activity-driven frame skipping)
 
 `HOI4_SHIM_PATCH_RENDER=1` (off by default until a clean A/B, see
-[PROFILE_1946.md](PROFILE_1946.md)) caps the visual frame rate while the
+[PROFILE_1946.md](PROFILE_1946.md)) draws only every Nth visual frame while the
 simulation is running, and keeps full rate when it is not.  It never reads the
 game's speed or pause variables: it infers "time is running" from a hook on the
 hourly simulation tick (plus the `CTaskThread::Run` entry, derived from the
@@ -9,6 +9,25 @@ already-resolved `WORKER_INC` site) and "the user is here" from a swizzle of
 `-[NSApplication sendEvent:]`, which sees every mouse move/click/scroll/key
 event.  The SDL Cocoa mouse/key hooks are installed first as the fallback, and
 the swizzle is deferred until AppKit is safely initialized (see below).
+
+## Why a ratio, not a time cap
+
+The first policy capped the active rate at 30 FPS: skip when the last draw was
+less than 33.3 ms ago.  A 40-minute late-game run with the layer enabled shows
+what that does:
+
+```
+render: drawn=97408 skipped=0 boost=86789 active=1/0 full=10618 ticks=2196
+        input=418400 tick_stamps=2202 swizzle=1
+```
+
+`skipped=0`.  Late-game frames already take longer than 33.3 ms, so the
+"33.3 ms since the last draw" test was always true and the cap never skipped a
+single frame - exactly in the heavy case where freeing main-thread time for the
+simulation matters most.  The active policy is therefore a ratio: draw one
+frame out of every `HOI4_SHIM_RENDER_EVERY` (default 2), independent of how long
+a frame takes.  Input still draws immediately and resets the ratio; paused and
+speed 1-3 still run at full rate.
 
 All addresses are unslid VM addresses of the 1.17 x86_64 build
 (`LC_UUID D7EC9213-B425-327C-BE2A-2DCF08F369E4`); `fileoff = vmaddr - 0x100000000`.
@@ -89,10 +108,11 @@ which runs the relocated prologue and continues at `0x100678f08`.
   frame cannot block either (no beach ball, no audio stutter).
 * **Tooltips / focus.** Input and UI state handling happen in `Idle` before the
   `Render` call.  Anything that is only advanced inside `Render` is delayed by
-  at most one capped interval (33 ms at 30 FPS, 66 ms at 15 FPS) and is fully
-  refreshed on the next drawn frame; it can never stay stale forever.  This is
-  the one property static analysis cannot prove exhaustively - the in-game A/B
-  check below must confirm tooltips, focus and the cursor.
+  at most one skipped frame (every 2nd frame by default; 66 ms at 15 FPS in
+  quiet mode) and is fully refreshed on the next drawn frame; it can never stay
+  stale forever.  This is the one property static analysis cannot prove
+  exhaustively - the in-game A/B check below must confirm tooltips, focus and
+  the cursor.
 
 The trailing code of `Render` (`0x100679089`..`0x100679133`) only updates
 smoothed timing values (`+0x1c`, `+0x20`, `+0x28`, `+0x2c`) and the `+0x579`
@@ -109,20 +129,21 @@ With `HOI4_SHIM_PATCH_RENDER=1`:
 
 | Condition | Mode | Behaviour |
 |---|---|---|
-| input within 100 ms | boost | draw immediately, ignore every cap |
-| hourly tick within 80 ms | active | cap at 30 FPS (skip if < 33333333 ns since the last draw) |
+| input within 100 ms | boost | draw immediately, reset the ratio counter |
+| hourly tick within 80 ms | active | draw 1 of every N frames (`EVERY`, default 2), regardless of frame duration |
 | paused / speed 1-3, quiet disabled | full | draw every frame (60 FPS nominal) |
 | paused, `HOI4_SHIM_RENDER_QUIET=1`, no input for 2 s | quiet | cap at 15 FPS |
 
 A tick/input stamp of 0 means "never happened yet", so a fresh process starts in
-full mode.
+full mode.  Entering active mode always starts at sequence 0, so the first frame
+draws; a boost resets the sequence as well.
 
 ## Environment
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `HOI4_SHIM_PATCH_RENDER=1` | `0` | Enable the whole layer |
-| `HOI4_SHIM_RENDER_FPS` | `30` | Active-mode cap |
+| `HOI4_SHIM_RENDER_EVERY` | `2` | Active draw ratio (clamped 1-4): draw 1 of every N frames |
 | `HOI4_SHIM_RENDER_QUIET_FPS` | `15` | Quiet-mode cap |
 | `HOI4_SHIM_RENDER_TICK_MS` | `80` | "Time is running" window |
 | `HOI4_SHIM_RENDER_INPUT_MS` | `100` | Input boost window |
@@ -142,21 +163,27 @@ rest of the layer keeps working.
 
 ```
 render: drawn=... skipped=... boost=... active=<draw>/<skip> quiet=<draw>/<skip>
-        full=... ticks=... input=... tick_stamps=... swizzle=<0|1>
+        full=... ticks=... input=... tick_stamps=... saved_ms=... swizzle=<0|1>
 ```
 
 `ticks` counts hourly-tick hook entries, `tick_stamps` counts every tick stamp
 (hourly hook plus the derived worker entry), `input` counts input events
 (`sendEvent:` or the SDL fallback), `swizzle` says whether `sendEvent:` was
 swizzled, and `boost` counts frames drawn because of the input boost.
+`saved_ms` is an estimate: `skipped * average frame interval`, where the
+interval is measured between consecutive `Render` entries (drawn or skipped).
+It is not a profile; it says how much wall time the skipped frames represent.
 
 ## Offline verification
 
 * `test/test_sites.c` checks every site's masked window at its hint against the
   real game binary (when installed) and requires a unique match.
 * `test/test_render.c` drives `hoi4_shim_render_decide` with a fake clock
-  through all four modes, the boundaries (80 ms tick, 100 ms input, 33.33 ms /
-  66.67 ms caps), precedence, the shared input stamp and bad arguments.
+  through all four modes, the boundaries (80 ms tick, 100 ms input, 66.67 ms
+  quiet cap), precedence, the shared input stamp and bad arguments.  The ratio
+  cases cover: active tick -> every 2nd frame skipped even when frames take
+  50 ms; input boost overrides a pending skip and resets the sequence;
+  paused -> no skip; `EVERY=1` -> no skip; `EVERY=4`; and the 1-4 clamp.
 * `test/test_swizzle.m` builds a dummy ObjC class, exchanges `sendEvent:` with
   a replacement via the objc runtime, checks the replacement runs and still
   reaches the original exactly once, then restores it.
@@ -176,10 +203,12 @@ swizzled, and `boost` counts frames drawn because of the input boost.
    `HOI4_SHIM_PATCH_RENDER=0` and `HOI4_SHIM_RENDER_STATS=1`.
 2. Repeat with `HOI4_SHIM_PATCH_RENDER=1` (same save, same speed).
 3. Take a new 10 s `sample` of the main thread in both runs.
-4. Expected: the render/UI-gfx share of the main thread falls from ~28.4% to
-   ~12-15% (the 30 FPS cap skips about half the draws), `skipped` grows while
-   `ticks` is non-zero, 30-day wall time does not regress, and audio, tooltips,
-   focus and the cursor behave normally.
+4. Expected: `skipped` is now greater than 0 during active late-game ticks
+   (with the old 30 FPS cap it was 0), `active` shows roughly equal draw/skip,
+   `saved_ms` is a large fraction of the run, the render/UI-gfx share of the
+   main thread falls by about half while time is running, and 30-day wall time
+   is lower with the layer on.  Audio, tooltips, focus and the cursor behave
+   normally.
 5. Also check: paused and speed 1 stay at full rate (`active`/`quiet` counters
    do not grow), moving the mouse or pressing a key wakes the frame instantly
    (`boost` grows), and quiet mode (if enabled) drops to 15 FPS only after 2 s.

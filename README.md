@@ -206,7 +206,7 @@ group is skipped so native zlib state can never meet zlib-ng state.
 | `HOI4_SHIM_PATCH_PEACE=1` | `0` | Enable peace-conference batching |
 | `HOI4_SHIM_PEACE_REL32=1` | off | Resolve peace begin/end by decoding calls |
 | `HOI4_SHIM_PATCH_RENDER=1` | `0` | Enable the render throttle |
-| `HOI4_SHIM_RENDER_FPS` | `30` | Active-mode frame cap |
+| `HOI4_SHIM_RENDER_EVERY` | `2` | Active draw ratio (1-4): draw 1 of every N frames |
 | `HOI4_SHIM_RENDER_QUIET=1` | off | Enable quiet mode |
 | `HOI4_SHIM_RENDER_QUIET_FPS` | `15` | Quiet-mode frame cap |
 | `HOI4_SHIM_RENDER_TICK_MS` | `80` | "Simulation is running" window |

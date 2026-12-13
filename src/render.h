@@ -16,15 +16,19 @@
 // No speed/pause memory is read.
 //
 // Modes (HOI4_SHIM_PATCH_RENDER=1):
-//   active   (tick < 80 ms ago)          cap at 30 FPS
-//   input    (input < 100 ms ago)        draw immediately, ignores every cap
+//   active   (tick < 80 ms ago)          draw every Nth frame (default N=2)
+//   input    (input < 100 ms ago)        draw immediately, resets the counter
 //   quiet    (optional, paused 2 s)      cap at 15 FPS
 //   full     (paused / speed 1-3)        no cap (draw every frame)
+//
+// The active skip is a ratio, not a time window: late-game frames already take
+// longer than any 30 FPS period, so a time-based cap never skipped one.  A
+// ratio always frees every other frame for the simulation.
 //
 // Env:
 //   HOI4_SHIM_PATCH_RENDER=0|1        enable/disable the layer (default 0:
 //                                     no clean A/B yet, see docs/PROFILE_1946.md)
-//   HOI4_SHIM_RENDER_FPS             active cap (default 30)
+//   HOI4_SHIM_RENDER_EVERY           active draw ratio, clamped 1-4 (default 2)
 //   HOI4_SHIM_RENDER_QUIET_FPS       quiet cap (default 15)
 //   HOI4_SHIM_RENDER_TICK_MS         tick-active window (default 80)
 //   HOI4_SHIM_RENDER_INPUT_MS        input boost window (default 100)
@@ -54,7 +58,7 @@ typedef struct {
     uint32_t tick_active_ms; // recent tick => simulation is running
     uint32_t input_boost_ms; // recent input => always draw
     uint32_t quiet_ms;       // idle time before quiet mode
-    uint32_t fps_active;     // cap while running
+    uint32_t every;          // active draw ratio: draw 1 of every N (1-4)
     uint32_t fps_quiet;      // cap while quiet
     uint32_t fps_full;       // nominal rate when paused
     int quiet_enabled;
@@ -65,14 +69,15 @@ typedef struct {
     uint64_t last_tick_ns;
     uint64_t last_input_ns;
     uint64_t last_draw_ns;
+    uint32_t active_seq; // active-mode frames since the last boost/reset
     int have_drawn;
 } hoi4_render_clock;
 
 typedef struct {
     int draw;             // 1 draw this frame, 0 skip it
     hoi4_render_mode mode;
-    uint32_t target_fps;  // 0 = uncapped
-    uint64_t interval_ns; // skip threshold for this mode
+    uint32_t target_fps;  // 0 = uncapped / ratio-based
+    uint64_t interval_ns; // time threshold for the capped (quiet) mode
 } hoi4_render_decision;
 
 // Pure limiter step.  Exported so the offline test can drive it with a fake
