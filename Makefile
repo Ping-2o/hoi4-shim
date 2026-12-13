@@ -134,7 +134,7 @@ test_hook: test/test_hook.c test/test_stubs.S src/hook.h
 	  -o $@ test/test_hook.c test/test_stubs.S -Wl,-undefined,dynamic_lookup
 
 # Same runtime resolution as test_hook: hoi4_shim_test_patch lives in the shim.
-test_patch: test/test_patch.c test/test_patch_stubs.S src/patch.h
+test_patch: test/test_patch.c test/test_patch_stubs.S src/patch.h src/hook.h src/sites.h
 	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
 	  -o $@ test/test_patch.c test/test_patch_stubs.S -Wl,-undefined,dynamic_lookup
 

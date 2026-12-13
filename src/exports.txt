@@ -1,5 +1,6 @@
 _hoi4_shim_test_hook
 _hoi4_shim_test_patch
+_hoi4_shim_patch_text_seq
 _hoi4_shim_scan_masked
 _hoi4_shim_parse_sites_ini
 _hoi4_shim_test_hint
