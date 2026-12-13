@@ -20,7 +20,7 @@ group is all-or-nothing.
 src/
   shim.c       stat/lstat/access cache, sysctl/sysconf CPU clamp, stat counters
   hook.c       zlib near-5 hooks, stream ownership tracking, trampolines
-  patch.c      xchg -> mov byte patches and rollback
+  patch.c      xchg -> mov and worker ref-transfer byte patches, rollback
   alloc.c      mimalloc zone install + foreign-pointer forwarding
   sites.c      the site table, masked matcher/scanner, sites.ini, fingerprint
   sites.h      site descriptors, resolution states, public helpers

@@ -46,12 +46,15 @@ enum site_id {
     SITE_INFLATE_RESET,
     SITE_XCHG_STATE_1,
     SITE_XCHG_STATE_2,
+    SITE_WORKER_DEC,
+    SITE_WORKER_INC,
     SITE_COUNT
 };
 
 typedef enum {
     SITE_LAYER_ZLIB = 1,
-    SITE_LAYER_XCHG = 2
+    SITE_LAYER_XCHG = 2,
+    SITE_LAYER_WORKER = 3
 } site_layer;
 
 typedef enum {
@@ -81,6 +84,10 @@ typedef struct {
     size_t copy_len;        // NEAR_HOOK: whole instructions relocated
     uint8_t need_trampoline;
     void *thunk;            // NEAR_HOOK target, assigned at runtime
+    // BYTE_PATCH only: when non-NULL, replace patch_len bytes at patch_off
+    // with this sequence instead of rewriting the single from_byte/to_byte.
+    const unsigned char *patch_bytes;
+    size_t patch_len;
 } site_desc;
 
 typedef enum {

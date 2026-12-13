@@ -419,6 +419,20 @@ int hoi4_shim_patch_text_byte(void *target, const unsigned char *expect,
     return patch_bytes((unsigned char *)target + patch_off, &code, 1) == 0 ? 0 : -4;
 }
 
+// Multi-byte sequence rewrite shared with the patch layer (patch.c).
+int hoi4_shim_patch_text_seq(void *target, const unsigned char *expect,
+                            size_t expect_len, size_t patch_off,
+                            const unsigned char *bytes, size_t len) {
+    if (!target || !expect || !bytes || !len || patch_off > expect_len ||
+        len > expect_len - patch_off)
+        return -1;
+    if (!verify_bytes(target, expect, expect_len))
+        return -2;
+    return patch_bytes((unsigned char *)target + patch_off, bytes, len) == 0
+               ? 0
+               : -4;
+}
+
 // Install one hook.  Returns 0 on success, negative on failure.
 static int install_hook(int id, void *target, const unsigned char *expect,
                         const unsigned char *mask, size_t expect_len,

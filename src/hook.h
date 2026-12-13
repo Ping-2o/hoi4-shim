@@ -55,4 +55,17 @@ int hoi4_shim_patch_text_byte(void *target, const unsigned char *expect,
                              size_t expect_len, size_t patch_off,
                              unsigned char from, unsigned char to);
 
+// Rewrite a short instruction sequence in executable text (all-or-nothing).
+//
+// The expect_len bytes at target must equal `expect`; only then are the
+// `len` bytes at target[patch_off] replaced by `bytes`.  Used for the worker
+// loop where an atomic `lock inc/dec` pair is removed as a unit.
+//
+// Returns 0 on success, -1 on bad arguments, -2 on a window mismatch, -4 if
+// the page could not be made writable (or another thread is executing
+// main-image text).
+int hoi4_shim_patch_text_seq(void *target, const unsigned char *expect,
+                            size_t expect_len, size_t patch_off,
+                            const unsigned char *bytes, size_t len);
+
 #endif // HOI4_SHIM_HOOK_H

@@ -17,6 +17,7 @@ code untouched) when the running game build does not match.
 | zlib-ng | Redirects the game's statically linked zlib 1.2.8 entry points to zlib-ng (`ZLIB_COMPAT`) with 5-byte jumps | zlib-ng is faster on x86_64; stream ownership is tracked so native streams keep working |
 | mimalloc | Installs the mimalloc malloc zone and wraps its entry points | Faster allocation, and foreign pointers are forwarded to their owning zone |
 | xchg patch | Rewrites two `xchg` state-release stores to plain `mov` stores | On x86_64 TSO a `mov` store is already a release store; `xchg` is a locked operation |
+| worker patch | Removes the mutex-protected `lock inc/dec` reference transfer in `CTaskThread::Run` | The consumer can take the queue slot's reference directly; two locked ops per task become none |
 
 ## Quick start (end user)
 
@@ -96,6 +97,7 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_CACHE_ANY=1` | off | Cache every path (test only) |
 | `HOI4_SHIM_ZLIB=0` | `1` | Disable the zlib layer |
 | `HOI4_SHIM_PATCH_XCHG=0` | `1` | Disable the xchg patches |
+| `HOI4_SHIM_PATCH_WORKER=0` | `1` | Disable the worker ref-transfer patches |
 | `HOI4_SHIM_MIMALLOC=0` | `1` | Do not install the mimalloc zone |
 | `HOI4_SHIM_SITES_INI=PATH` | user config | Use another sites.ini |
 | `HOI4_SHIM_LOG_LEVEL=...` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
