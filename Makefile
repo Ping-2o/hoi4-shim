@@ -98,7 +98,7 @@ $(OBJ)/hook.o: src/hook.c src/hook.h src/sites.h src/log.h src/report.h | $(OBJ)
 $(OBJ)/sites.o: src/sites.c src/sites.h src/log.h src/report.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -c -o $@ $<
 
-$(OBJ)/alloc.o: src/alloc.c $(MIM_DIR)/include/mimalloc.h src/report.h | $(OBJ)
+$(OBJ)/alloc.o: src/alloc.c src/report.h $(MIM_LIB) | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) $(MIM_INC) -c -o $@ $<
 
 $(OBJ)/patch.o: src/patch.c src/patch.h src/hook.h src/sites.h src/log.h src/report.h | $(OBJ)
