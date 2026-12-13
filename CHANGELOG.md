@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Render throttle policy.
+
+* The active-mode cap is now an activity-driven ratio instead of a 30 FPS
+  time window: while the tick is active, draw 1 of every `N` frames
+  (`HOI4_SHIM_RENDER_EVERY`, default 2, clamped 1-4).  A late-game run showed
+  the time cap never skipped (`skipped=0`) because frames already take longer
+  than 33.3 ms.  Input still draws immediately and resets the ratio; paused and
+  speed 1-3 keep full rate.  The render line gains an estimated `saved_ms`
+  counter (`skipped * average frame interval`).  `HOI4_SHIM_RENDER_FPS` is
+  retired.
+
 Update resilience.
 
 * `sites.ini` is versioned by the main executable's `LC_UUID`.  On a mismatch

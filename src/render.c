@@ -51,14 +51,18 @@ int hoi4_shim_render_decide(const hoi4_render_policy *p,
         return 0;
     }
 
-    // Simulation running: keep the visual rate low.  last_tick_ns == 0 means
-    // the tick hook never fired yet, so time cannot be running.
+    // Simulation running: draw one frame out of every N, independent of how
+    // long a frame takes.  A time-based cap is useless here: in the late game
+    // a frame already costs more than 33 ms, so "since_draw >= 33 ms" was
+    // always true and never skipped anything.  last_tick_ns == 0 means the tick
+    // hook never fired yet, so time cannot be running.
     if (c->last_tick_ns &&
         since_tick < (uint64_t)p->tick_active_ms * 1000000ull) {
+        uint32_t every = p->every < 1 ? 1 : (p->every > 4 ? 4 : p->every);
         out->mode = HOI4_RENDER_MODE_ACTIVE;
-        out->target_fps = p->fps_active;
-        out->interval_ns = period_ns(p->fps_active);
-        out->draw = !c->have_drawn || since_draw >= out->interval_ns;
+        out->target_fps = 0;
+        out->interval_ns = 0;
+        out->draw = every == 1 || (c->active_seq % every) == 0;
         return 0;
     }
 
@@ -91,6 +95,7 @@ static int g_rollback_at_exit;
 static _Atomic uint64_t g_last_tick_ns;
 static _Atomic uint64_t g_last_input_ns;
 static _Atomic uint64_t g_last_draw_ns;
+static _Atomic uint32_t g_active_seq;
 static _Atomic int g_have_drawn;
 
 static _Atomic uint64_t g_drawn;
@@ -104,6 +109,9 @@ static _Atomic uint64_t g_full_draw;
 static _Atomic uint64_t g_tick_calls;
 static _Atomic uint64_t g_input_events;
 static _Atomic uint64_t g_tick_stamps;
+static _Atomic uint64_t g_prev_render_ns;  // last Render entry, for frame cost
+static _Atomic uint64_t g_frame_total_ns;  // sum of frame intervals
+static _Atomic uint64_t g_frame_samples;   // number of frame intervals
 static _Atomic int g_swizzle_ok;
 
 // Deferred sendEvent: install.  0 = pending, 1 = one thread is installing,
@@ -154,12 +162,26 @@ static const unsigned char worker_entry_prologue[WORKER_ENTRY_COPY] = {
 
 static int render_should_skip(void) {
     uint64_t now = hoi4_shim_now_ns();
+
+    // Average frame interval, kept for the estimated saved-ms counter.  Every
+    // Render entry (drawn or skipped) contributes one interval; skipping a
+    // frame saves roughly one interval of main-thread work in the late game,
+    // where a frame already costs more than a 30 FPS period.
+    uint64_t prev =
+        atomic_exchange_explicit(&g_prev_render_ns, now, memory_order_relaxed);
+    if (prev && now > prev) {
+        atomic_fetch_add_explicit(&g_frame_total_ns, now - prev,
+                                  memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_frame_samples, 1, memory_order_relaxed);
+    }
+
     hoi4_render_clock c;
     c.now_ns = now;
     c.last_tick_ns = atomic_load_explicit(&g_last_tick_ns, memory_order_relaxed);
     c.last_input_ns =
         atomic_load_explicit(&g_last_input_ns, memory_order_relaxed);
     c.last_draw_ns = atomic_load_explicit(&g_last_draw_ns, memory_order_relaxed);
+    c.active_seq = atomic_load_explicit(&g_active_seq, memory_order_relaxed);
     c.have_drawn = atomic_load_explicit(&g_have_drawn, memory_order_relaxed);
 
     hoi4_render_decision d;
@@ -169,17 +191,23 @@ static int render_should_skip(void) {
     switch (d.mode) {
     case HOI4_RENDER_MODE_BOOST:
         atomic_fetch_add_explicit(&g_boost, 1, memory_order_relaxed);
+        // Input resets the ratio so the next active frame draws immediately.
+        atomic_store_explicit(&g_active_seq, 0, memory_order_relaxed);
         break;
     case HOI4_RENDER_MODE_ACTIVE:
         atomic_fetch_add_explicit(&g_active_draw, d.draw, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_active_skip, !d.draw, memory_order_relaxed);
+        atomic_store_explicit(&g_active_seq, c.active_seq + 1,
+                              memory_order_relaxed);
         break;
     case HOI4_RENDER_MODE_QUIET:
         atomic_fetch_add_explicit(&g_quiet_draw, d.draw, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_quiet_skip, !d.draw, memory_order_relaxed);
+        atomic_store_explicit(&g_active_seq, 0, memory_order_relaxed);
         break;
     default:
         atomic_fetch_add_explicit(&g_full_draw, 1, memory_order_relaxed);
+        atomic_store_explicit(&g_active_seq, 0, memory_order_relaxed);
         break;
     }
 
@@ -492,7 +520,8 @@ __attribute__((constructor)) static void render_init(void) {
     g_policy.tick_active_ms = env_u32("HOI4_SHIM_RENDER_TICK_MS", 80);
     g_policy.input_boost_ms = env_u32("HOI4_SHIM_RENDER_INPUT_MS", 100);
     g_policy.quiet_ms = env_u32("HOI4_SHIM_RENDER_QUIET_MS", 2000);
-    g_policy.fps_active = env_u32("HOI4_SHIM_RENDER_FPS", 30);
+    uint32_t every = env_u32("HOI4_SHIM_RENDER_EVERY", 2);
+    g_policy.every = every < 1 ? 1 : (every > 4 ? 4 : every);
     g_policy.fps_quiet = env_u32("HOI4_SHIM_RENDER_QUIET_FPS", 15);
     g_policy.fps_full = 60;
     g_policy.quiet_enabled = env_flag("HOI4_SHIM_RENDER_QUIET", 0);
@@ -529,11 +558,23 @@ __attribute__((constructor)) static void render_init(void) {
 
     hoi4_log(HOI4_LOG_INFO,
              "render: %d/%d hooks installed, swizzle=deferred worker=%d "
-             "(active<=%u ms cap=%u fps, input<=%u ms boost, quiet=%d/%u ms "
+             "(active<=%u ms draw 1/%u, input<=%u ms boost, quiet=%d/%u ms "
              "cap=%u fps)",
              ok, SITE_N, g_worker_hooked, g_policy.tick_active_ms,
-             g_policy.fps_active, g_policy.input_boost_ms,
-             g_policy.quiet_enabled, g_policy.quiet_ms, g_policy.fps_quiet);
+             g_policy.every, g_policy.input_boost_ms, g_policy.quiet_enabled,
+             g_policy.quiet_ms, g_policy.fps_quiet);
+}
+
+// Estimated main-thread time saved: skipped frames * average frame interval.
+static uint64_t render_saved_ms(void) {
+    uint64_t samples =
+        atomic_load_explicit(&g_frame_samples, memory_order_relaxed);
+    if (!samples)
+        return 0;
+    uint64_t avg_ns =
+        atomic_load_explicit(&g_frame_total_ns, memory_order_relaxed) / samples;
+    uint64_t skipped = atomic_load_explicit(&g_skipped, memory_order_relaxed);
+    return skipped * avg_ns / 1000000ull;
 }
 
 __attribute__((destructor)) static void render_fini(void) {
@@ -541,7 +582,7 @@ __attribute__((destructor)) static void render_fini(void) {
         fprintf(stderr,
                 "[hoi4-shim] render: drawn=%llu skipped=%llu boost=%llu "
                 "active=%llu/%llu quiet=%llu/%llu full=%llu ticks=%llu "
-                "input=%llu tick_stamps=%llu swizzle=%d\n",
+                "input=%llu tick_stamps=%llu saved_ms=%llu swizzle=%d\n",
                 (unsigned long long)g_drawn, (unsigned long long)g_skipped,
                 (unsigned long long)g_boost, (unsigned long long)g_active_draw,
                 (unsigned long long)g_active_skip,
@@ -551,6 +592,7 @@ __attribute__((destructor)) static void render_fini(void) {
                 (unsigned long long)g_tick_calls,
                 (unsigned long long)g_input_events,
                 (unsigned long long)g_tick_stamps,
+                (unsigned long long)render_saved_ms(),
                 atomic_load(&g_swizzle_ok));
     }
     if (g_rollback_at_exit)
@@ -561,14 +603,16 @@ void hoi4_shim_report_render(FILE *f) {
     fprintf(f,
             "render:  drawn=%llu skipped=%llu boost=%llu active=%llu/%llu "
             "quiet=%llu/%llu full=%llu ticks=%llu input=%llu tick_stamps=%llu "
-            "swizzle=%d\n",
+            "saved_ms=%llu swizzle=%d\n",
             (unsigned long long)g_drawn, (unsigned long long)g_skipped,
             (unsigned long long)g_boost, (unsigned long long)g_active_draw,
             (unsigned long long)g_active_skip, (unsigned long long)g_quiet_draw,
             (unsigned long long)g_quiet_skip, (unsigned long long)g_full_draw,
             (unsigned long long)g_tick_calls,
             (unsigned long long)g_input_events,
-            (unsigned long long)g_tick_stamps, atomic_load(&g_swizzle_ok));
+            (unsigned long long)g_tick_stamps,
+            (unsigned long long)render_saved_ms(),
+            atomic_load(&g_swizzle_ok));
 }
 
 // ---------------------------------------------------------------------------
@@ -596,16 +640,20 @@ void hoi4_shim_test_render_force(int mode) {
     if (mode == 1) {
         atomic_store(&g_last_tick_ns, now);
         atomic_store(&g_last_draw_ns, now);
+        // Second active frame with the default EVERY=2: the ratio skips it.
+        atomic_store(&g_active_seq, 1);
         atomic_store(&g_have_drawn, 1);
     } else if (mode == 2) {
         atomic_store(&g_last_tick_ns, now);
         atomic_store(&g_last_input_ns, now);
         atomic_store(&g_last_draw_ns, now);
+        atomic_store(&g_active_seq, 0);
         atomic_store(&g_have_drawn, 1);
     } else {
         atomic_store(&g_last_tick_ns, 0);
         atomic_store(&g_last_input_ns, 0);
         atomic_store(&g_last_draw_ns, 0);
+        atomic_store(&g_active_seq, 0);
         atomic_store(&g_have_drawn, 0);
     }
 }

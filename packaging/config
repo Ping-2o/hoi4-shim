@@ -47,7 +47,10 @@ GAME_APP=/Applications/hoi4.app
 # ---------------------------------------------------------------------------
 
 # Render throttle tuning (only used when HOI4_SHIM_PATCH_RENDER=1).
-# HOI4_SHIM_RENDER_FPS=30
+# While the simulation runs, draw 1 of every N frames (N clamped 1-4).
+# HOI4_SHIM_RENDER_EVERY=2
+# HOI4_SHIM_RENDER_TICK_MS=80
+# HOI4_SHIM_RENDER_INPUT_MS=100
 # HOI4_SHIM_RENDER_QUIET=0
 # HOI4_SHIM_RENDER_QUIET_FPS=15
 
