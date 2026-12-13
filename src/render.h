@@ -9,17 +9,23 @@
 // The throttle only reacts to what the game itself does:
 //   * a hook on the hourly simulation tick stamps g_last_tick_ns.  A tick in
 //     the last 80 ms means time is running.
-//   * -[NSApplication sendEvent:] is swizzled (objc runtime) and stamps
-//     g_last_input_ns for every mouse move/click/scroll/key event.  If the
-//     class or selector is absent, the SDL Cocoa mouse/key hooks are the
-//     fallback.
+//   * -[NSApplication sendEvent:] is swizzled (objc runtime) and every event
+//     is classified: only genuine user activity (mouse motion with a real
+//     delta, buttons, scroll, key down, gestures) arms the boost.  Zero-delta
+//     motion, key up, flags-changed, periodic and app-defined events are
+//     ignored.  If the class or selector is absent, the SDL Cocoa mouse/key
+//     hooks are the fallback.
 // No speed/pause memory is read.
 //
 // Modes (HOI4_SHIM_PATCH_RENDER=1):
 //   active   (tick < 80 ms ago)          draw every Nth frame (default N=2)
-//   input    (input < 100 ms ago)        draw immediately, resets the counter
+//   input    (boost window armed)        draw this frame, reset the ratio
 //   quiet    (optional, paused 2 s)      cap at 15 FPS
 //   full     (paused / speed 1-3)        no cap (draw every frame)
+//
+// The boost is one-shot: an armed window draws the current frame and resets
+// the active sequence, then it is consumed.  A burst cannot extend it; the
+// next window is armed at most one boost-window after the previous arm.
 //
 // The active skip is a ratio, not a time window: late-game frames already take
 // longer than any 30 FPS period, so a time-based cap never skipped one.  A
@@ -67,7 +73,8 @@ typedef struct {
 typedef struct {
     uint64_t now_ns;
     uint64_t last_tick_ns;
-    uint64_t last_input_ns;
+    uint64_t last_input_ns;   // last genuine input, for the quiet timer
+    uint64_t boost_until_ns;  // armed boost window (0 = none)
     uint64_t last_draw_ns;
     uint32_t active_seq; // active-mode frames since the last boost/reset
     int have_drawn;
@@ -85,6 +92,21 @@ typedef struct {
 int hoi4_shim_render_decide(const hoi4_render_policy *policy,
                             const hoi4_render_clock *clk,
                             hoi4_render_decision *out);
+
+// Pure NSEvent classification.  `event_type` is -[NSEvent type], the deltas
+// are -[NSEvent deltaX]/deltaY.  Returns 1 only for genuine user activity:
+// mouse motion with a non-zero delta, mouse/other button down/up, a scroll
+// with a non-zero delta, key down and the magnify/rotate/swipe gestures.
+// Key up, flags-changed, periodic, app/system-defined, cursor and enter/exit
+// events, and zero-delta motion all return 0.
+int hoi4_shim_input_classify(uint64_t event_type, double delta_x,
+                             double delta_y);
+
+// Pure boost-window arming rule.  A new window is armed only when none is
+// active and at least one window has passed since the previous arm, so a
+// burst of events extends the boost by at most one window.
+int hoi4_shim_boost_arm(uint64_t now_ns, uint64_t boost_until_ns,
+                        uint64_t last_arm_ns, uint32_t boost_ms);
 
 // Per-layer run-summary section.
 void hoi4_shim_report_render(FILE *f);
@@ -105,8 +127,12 @@ int hoi4_shim_swizzle_restore(void *cls, const char *sel_name);
 // Offline test glue (exported from shim.dylib; used by test_hook/test_render).
 void hoi4_shim_test_render_bind(void);
 void hoi4_shim_test_render_force(int mode);
-void hoi4_shim_test_input_stamp(void);
+// Feed one event through the same classification/stamp path as sendEvent:.
+void hoi4_shim_test_input_event(uint64_t event_type, double delta_x,
+                                double delta_y);
 uint64_t hoi4_shim_test_last_input_ns(void);
+uint64_t hoi4_shim_test_boost_until_ns(void);
+uint64_t hoi4_shim_test_input_stamps(void);
 
 #ifdef __cplusplus
 }
