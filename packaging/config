@@ -1,0 +1,3 @@
+# hoi4-shim launcher configuration
+# Path to Hearts of Iron IV.app (Steam or direct install).
+GAME_APP=/Applications/hoi4.app

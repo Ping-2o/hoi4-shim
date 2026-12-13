@@ -1,0 +1,20 @@
+--- a/src/prim/osx/alloc-override-zone.c
++++ b/src/prim/osx/alloc-override-zone.c
+@@ -417,13 +417,11 @@
+   }
+ }
+ 
+-#if defined(__clang__)
+-__attribute__((constructor(101))) // highest priority
+-#else
+-__attribute__((constructor))      // priority level is not supported by gcc
+-#endif
++// hoi4-shim patch: do not install the zone from a high-priority constructor.
++// The shim's own constructor calls this after reading HOI4_SHIM_MIMALLOC so the
++// knob can leave the system default zone untouched.  Function body unchanged.
+ __attribute__((used))
+-static void _mi_macos_override_malloc(void) {
++void _mi_macos_override_malloc(void) {
+   malloc_zone_t* purgeable_zone = NULL;
+ 
+   #if defined(MAC_OS_X_VERSION_10_6) && (MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_X_VERSION_10_6)

@@ -1,0 +1,229 @@
+# Developing hoi4-shim
+
+This document is for people changing the shim.  User documentation is in
+[../README.md](../README.md).
+
+## What this is
+
+`shim.dylib` is an x86_64 dylib injected into the x86_64 HOI4 process running
+under Rosetta 2 on Apple Silicon.  It has no install-time effect on the game:
+all changes are in-process and all of them are guarded by byte signatures.
+
+The shim is fail-open by design.  A site that cannot be verified is skipped and
+the native code keeps running.  The only unsafe outcome the code explicitly
+avoids is mixing native zlib state with zlib-ng state, which is why the stream
+group is all-or-nothing.
+
+## File map
+
+```
+src/
+  shim.c       stat/lstat/access cache, sysctl/sysconf CPU clamp, stat counters
+  hook.c       zlib near-5 hooks, stream ownership tracking, trampolines
+  patch.c      xchg -> mov byte patches and rollback
+  alloc.c      mimalloc zone install + foreign-pointer forwarding
+  sites.c      the site table, masked matcher/scanner, sites.ini, fingerprint
+  sites.h      site descriptors, resolution states, public helpers
+  hook.h       zlib hook ids + exported test entry points
+  patch.h      patch layer API
+  log.c/.h     leveled logging (stderr + rotating file)
+  report.c/.h  end-of-run summary (last-run.txt / HOI4_SHIM_STATS)
+  version.h    shim version string
+  exports.txt  symbols exported from the dylib (test ABI only)
+tools/
+  doctor.c     offline install/signature checker (links sites.o + log.o)
+test/
+  test_prog.c  stat cache + CPU clamp through the injected shim
+  test_hook.c  zlib hook install + stream routing (test_stubs.S supplies code)
+  test_alloc.c mimalloc zone + foreign pointers
+  test_patch.c xchg -> mov semantics and refusal paths
+  test_sites.c masked scanner + sites.ini parser
+packaging/     launcher app, install/uninstall, QUICKSTART, config templates
+```
+
+## Startup order
+
+Every layer is a `__attribute__((constructor))` in the dylib:
+
+1. `report_start` records the monotonic start time.
+2. `shim_init` resolves the interposed originals, computes the game prefix and
+   the CPU limit.
+3. `alloc_init` installs the mimalloc zone.
+4. `zlib_hook_init` assigns thunks, calls `hoi4_shim_sites_init()` once, and
+   installs the zlib hooks.
+5. `patch_init` calls `hoi4_shim_sites_init()` (idempotent) and applies the
+   byte patches.
+
+`hoi4_shim_sites_init()` is idempotent and must stay callable from any
+constructor: it loads the config, reads the fingerprint, resolves every site,
+applies the stream-group rule and logs the result.
+
+At exit, each layer's destructor prints its optional per-layer stats
+(`*_STATS`), and `report_finish` writes the summary.  Destructor order does not
+matter for the summary because it only reads counters that live in static
+storage.
+
+## Site resolution
+
+`site_desc` (in `src/sites.h`) describes one place in the game image:
+
+* `sig` / `mask` / `window_len` - the masked byte window.
+* `vmaddr_hint` - the unslid address in the build the signature came from.
+* `kind` - `NEAR_HOOK` (5-byte JMP) or `BYTE_PATCH`.
+* `group` - `STREAM` (all-or-nothing), `STATELESS`, or `NONE`.
+* `patch_off`, `from_byte`, `to_byte` - for `BYTE_PATCH`.
+* `copy_len`, `need_trampoline` - for `NEAR_HOOK`.
+
+Resolution (`resolve_site`):
+
+1. If the hint (or configured `vmaddr`) lies in an executable segment and the
+   masked signature matches there, the site is `HINT`.
+2. Otherwise scan the executable `__TEXT` range for the masked signature.
+   Exactly one match is `SCAN`; zero is `MISS`; more than one is `AMBIGUOUS`.
+3. Disabled sites are `DISABLED`.  A resolved stream site whose group was
+   turned off becomes `GROUP_OFF`.
+
+`hoi4_shim_scan_masked` anchors on the first exact byte and uses `memchr`, so
+the common case is a fast pass over the text segment.
+
+## Adding a site
+
+1. Add an id to `enum site_id` in `src/sites.h`.  **Do not reorder the zlib
+   ids**: `test/test_hook.c` uses them as an ABI.
+2. Add a row to `g_table` in `src/sites.c` with a signature copied from the
+   game binary.
+3. If it is hooked, add runtime state in the owning layer and a thunk, then
+   `hoi4_shim_sites_set_thunk(id, thunk)` in that layer's `assign_thunks()`.
+4. Add a section name to the `sites.ini` template comment in `write_template()`
+   and in `packaging/sites.ini`.
+5. Add it to the report if it has counters.
+6. Run `make test` and `./hoi4-shim-doctor --game /path/to/hoi4.app`.
+
+## How the layers work
+
+### stat cache (`shim.c`)
+
+`__DATA,__interpose` replaces `stat$INODE64`, `lstat$INODE64`, `access`,
+`sysctlbyname`, `sysctl` and `sysconf`.  64 shards x 256 direct-mapped slots,
+keyed by a string (`s:<path>`, `l:<path>`, `a:<path>:<mode>`).  Only successful
+lookups are cached, and paths under
+`~/Documents/Paradox Interactive/Hearts of Iron IV/` are never cached (the game
+writes saves there).  `fstat` is never cached.
+
+### CPU clamp (`shim.c`)
+
+`hw.perflevel0.logicalcpu` (P-core count) is read with the original
+`sysctlbyname` and used as the limit for `hw.logicalcpu`, `hw.logicalcpu_max`,
+`hw.ncpu`, `hw.physicalcpu`, `hw.physicalcpu_max`, the equivalent `sysctl` MIBs
+and `_SC_NPROCESSORS_ONLN`/`_SC_NPROCESSORS_CONF`.  `HOI4_SHIM_CPUS` overrides
+the limit.
+
+### zlib (`hook.c`)
+
+Each of the ten zlib entry points gets a 5-byte relative `JMP` to a thunk.
+`z_stream` state must never cross implementations, so a stream is recorded as
+inflate/deflate-owned when it is initialised through our thunk.  Process/end/
+reset thunks route owned streams to zlib-ng and unowned streams to the native
+function through a relocated trampoline (the first `copy_len` bytes are copied
+and followed by a jump back).
+
+Installation is rolled back if any member of the stream group fails.  The stateless
+entries (`crc32`, `adler32`) are independent.
+
+### mimalloc (`alloc.c`)
+
+`_mi_macos_override_malloc()` registers the zone; `alloc.c` then wraps its
+`malloc`/`free`/`size`/`realloc`/... entry points.  Pointers inside the
+mimalloc heap go to mimalloc.  Foreign pointers are dispatched by walking the
+zone registry and asking each zone's `claimed_address()`, with the saved
+default zone as fallback.  `malloc_zone_from_ptr()` is deliberately not used:
+it can call the zone's `size()`, which is our wrapper, which would recurse.
+
+### xchg patch (`patch.c`)
+
+The game's state-release store is `mov eax, imm32; xchg [rbx+0x48], eax`.  On
+x86_64 TSO a `mov` store is already a release store, and the discarded return
+value of `xchg` is never used, so `0x87` can be rewritten to `0x89` in place.
+Both encodings are `87|89 43 48`.  The whole window (including the `mov`) is
+verified first; a mismatch refuses the site.
+
+## Rosetta 2 gotchas found so far
+
+These are the reasons the code looks the way it does.  Do not "simplify" them
+without re-testing under Rosetta.
+
+* **`dlsym(RTLD_NEXT, ...)` resolves to our own replacement.**
+  Under Rosetta the process-wide interposition applies to `dlsym`'s lookup, so
+  asking for `sysctlbyname` returns `shim_sysctlbyname`.  Assigning that to
+  `orig_*` makes the replacement call itself until the stack overflows.  Worse,
+  libSystem calls `stat`/`sysctlbyname` from its own initializer before our
+  constructor runs, and `dlsym` at that point can deadlock on dyld's lock.
+  The fix: read the original from the interpose table's replacee slot, which
+  dyld binds before any initializer.  `interpose_original()` does exactly that.
+* **`_dyld_get_image_header(0)` is not the main executable.**  With
+  `DYLD_INSERT_LIBRARIES` image index 0 can be the inserted dylib.  Use
+  `_NSGetMachExecuteHeader()`, which always returns the real main image.
+* **`__PAGEZERO` spans the low 4 GB but is not mapped.**  Any "is this address
+  in the image?" test must check `initprot & VM_PROT_READ` (or `EXECUTE`), or a
+  bad hint/override faults on read.
+* **`xchg` -> `mov` semantics.**  `xchg [mem], reg` is implicitly locked and
+  returns the old value; the game discards it.  A plain `mov` is a release
+  store on TSO.  The patch is only valid because the return value is unused -
+  verify that before applying it to a new site.
+* **Do not suspend threads while patching.**  `thread_suspend()` on Rosetta's
+  helper threads can deadlock the process.  Instead the code reads every other
+  thread's PC and refuses to patch while one is inside the main image's
+  executable text.  Hooks are installed from constructors, before the game
+  starts its own threads.
+
+## Tests
+
+`make test` runs five offline binaries with the shim injected via
+`DYLD_INSERT_LIBRARIES`.  They never launch the game.
+
+* `test_prog` - 1000 `stat` calls on a file, checks the cache and the CPU
+  clamp.
+* `test_hook` - installs zlib hooks on stub functions, checks that owned
+  streams go to zlib-ng and foreign streams go to the native trampoline.
+* `test_alloc` - checks the mimalloc zone is default and that foreign
+  pointers can be freed/sized/reallocated.
+* `test_patch` - checks the xchg -> mov rewrite preserves the stored value and
+  refuses mismatches.
+* `test_sites` - checks the masked scanner and the sites.ini parser.
+
+`make test` also runs `test_prog` once more in a throwaway `HOME` with
+`HOI4_SHIM_LOG_LEVEL=debug` and checks that the log file and `last-run.txt`
+were written.
+
+The exported symbols used by the tests are listed in `src/exports.txt`; only
+those four test helpers are exported.
+
+## Building the vendored dependencies
+
+The Makefile downloads and builds them on demand:
+
+```sh
+make zlib-ng     # third_party/zlib-ng-build/libz.a (ZLIB_COMPAT, static)
+make mimalloc    # third_party/mimalloc-build/libmimalloc.a (MI_OSX_ZONE=1)
+```
+
+Both are configured with `-DCMAKE_OSX_ARCHITECTURES=x86_64` and a 10.13
+deployment target.  mimalloc is patched (`third_party/mimalloc-hoi4-shim.patch`)
+so its zone override does not install itself from a constructor; `alloc.c`
+decides when.
+
+## The doctor
+
+`tools/doctor.c` links `sites.o` + `log.o` only.  It maps the game binary from
+disk, finds the x86_64 slice of a thin or fat Mach-O, locates the executable
+`__TEXT` segment, and checks each site's hint and scan against the file bytes
+(no slide on disk).  It never executes game code and never loads the shim.
+
+Exit codes: `0` all checks passed, `1` a check failed, `2` usage/path error.
+
+## Style
+
+* C11, `-Wall -Wextra`, no C++ in the shim.
+* Keep the comments that explain a non-obvious constraint (especially the
+  Rosetta ones).  Remove comments that restate the code.
+* `make fmt` applies `clang-format` when it is installed.

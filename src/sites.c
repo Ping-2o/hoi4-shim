@@ -1,0 +1,801 @@
+// hoi4-shim site table, signature resolver and config loading.
+//
+// See sites.h for the resolution order.  This file owns the only table of
+// addresses/signatures the shim knows about; hook.c and patch.c consume it.
+
+#define _DARWIN_C_SOURCE
+
+#include "sites.h"
+
+#include "log.h"
+#include "report.h"
+
+#include <errno.h>
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/vm_prot.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ---------------------------------------------------------------------------
+// prologue signatures (exact byte copies of the 1.17 x86_64 build)
+// ---------------------------------------------------------------------------
+
+// clang-format off
+static const unsigned char sig_inflate_init2[] = {
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x50,0x41,0xbe,
+    0xfa,0xff,0xff,0xff,0x48,0x85,0xd2,0x0f,0x84,0x67,0x01,0x00};
+static const unsigned char sig_inflate[] = {
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
+    0x53,0x48,0x81,0xec,0x88,0x00,0x00,0x00,0x48,0x89,0x75,0x88,
+    0xb8,0xfe,0xff,0xff,0xff,0x48};
+static const unsigned char sig_inflate_end[] = {
+    0x55,0x48,0x89,0xe5,0x53,0x50,0xb8,0xfe,0xff,0xff,0xff,0x48,
+    0x85,0xff,0x74,0x3f,0x48,0x89,0xfb,0x48,0x8b,0x77,0x38,0x48};
+static const unsigned char sig_deflate_init2[] = {
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
+    0x53,0x48,0x83,0xec,0x18,0x48,0x8b,0x45,0x10,0xbb,0xfa,0xff};
+static const unsigned char sig_deflate[] = {
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
+    0x53,0x48,0x83,0xec,0x18,0xb8,0xfe,0xff,0xff,0xff,0x48,0x85,
+    0xff,0x0f,0x84,0x53,0x02,0x00};
+static const unsigned char sig_deflate_end[] = {
+    0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0xb8,0xfe,0xff,0xff,0xff,
+    0x48,0x85,0xff,0x0f,0x84,0xab,0x00,0x00,0x00,0x48,0x89,0xfb};
+static const unsigned char sig_crc32[] = {
+    0x48,0x85,0xf6,0x0f,0x84,0xb5,0x00,0x00,0x00,0x55,0x48,0x89,
+    0xe5,0x53,0x48,0x89,0xf9,0xf7,0xd1,0x85,0xd2,0x0f,0x84,0xac};
+static const unsigned char sig_adler32[] = {
+    0x55,0x48,0x89,0xe5,0x48,0x89,0xf9,0x0f,0xb7,0xf9,0xc1,0xe9,
+    0x10,0x83,0xfa,0x01,0x75,0x47,0x0f,0xb6,0x06,0x48,0x8d,0x14};
+static const unsigned char sig_deflate_reset_keep[] = {
+    0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0xb8,0xfe,0xff,0xff,0xff,
+    0x48,0x85,0xff,0x0f,0x84,0x3e,0x01,0x00,0x00,0x48,0x89,0xfb};
+static const unsigned char sig_inflate_reset[] = {
+    0x55,0x48,0x89,0xe5,0xb8,0xfe,0xff,0xff,0xff,0x48,0x85,0xff,
+    0x0f,0x84,0x97,0x00,0x00,0x00,0x48,0x8b,0x4f,0x38,0x48,0x85};
+
+// mov eax,1 ; xchg [rbx+0x48],eax   (window starts 5 bytes before the opcode)
+static const unsigned char sig_xchg_state_1[] = {0xb8,0x01,0x00,0x00,0x00,0x87,0x43,0x48};
+static const unsigned char sig_xchg_state_2[] = {0xb8,0x02,0x00,0x00,0x00,0x87,0x43,0x48};
+// clang-format on
+
+// ---------------------------------------------------------------------------
+// the table
+// ---------------------------------------------------------------------------
+
+// Non-const: NEAR_HOOK thunks are assigned at startup.
+static site_desc g_table[SITE_COUNT] = {
+    [SITE_INFLATE_INIT2] = {
+        "inflateInit2_", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x102992090, sig_inflate_init2, NULL,
+        sizeof sig_inflate_init2, 0, 0, 0, 6, 0, NULL},
+    [SITE_INFLATE] = {
+        "inflate", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x1029922d0, sig_inflate, NULL,
+        sizeof sig_inflate, 0, 0, 0, 6, 1, NULL},
+    [SITE_INFLATE_END] = {
+        "inflateEnd", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x102994910, sig_inflate_end, NULL,
+        sizeof sig_inflate_end, 0, 0, 0, 5, 1, NULL},
+    [SITE_DEFLATE_INIT2] = {
+        "deflateInit2_", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x10298d7f0, sig_deflate_init2, NULL,
+        sizeof sig_deflate_init2, 0, 0, 0, 6, 0, NULL},
+    [SITE_DEFLATE] = {
+        "deflate", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x10298e5f0, sig_deflate, NULL,
+        sizeof sig_deflate, 0, 0, 0, 6, 1, NULL},
+    [SITE_DEFLATE_END] = {
+        "deflateEnd", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x10298daa0, sig_deflate_end, NULL,
+        sizeof sig_deflate_end, 0, 0, 0, 6, 1, NULL},
+    [SITE_CRC32] = {
+        "crc32", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STATELESS, 0x10298d060, sig_crc32, NULL,
+        sizeof sig_crc32, 0, 0, 0, 9, 0, NULL},
+    [SITE_ADLER32] = {
+        "adler32", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STATELESS, 0x10298ca30, sig_adler32, NULL,
+        sizeof sig_adler32, 0, 0, 0, 7, 0, NULL},
+    [SITE_DEFLATE_RESET_KEEP] = {
+        "deflateResetKeep", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x10298db80, sig_deflate_reset_keep, NULL,
+        sizeof sig_deflate_reset_keep, 0, 0, 0, 6, 1, NULL},
+    [SITE_INFLATE_RESET] = {
+        "inflateReset", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_STREAM, 0x102991e70, sig_inflate_reset, NULL,
+        sizeof sig_inflate_reset, 0, 0, 0, 9, 1, NULL},
+    [SITE_XCHG_STATE_1] = {
+        "XCHG_STATE_1", SITE_LAYER_XCHG, SITE_KIND_BYTE_PATCH,
+        SITE_GROUP_NONE, 0x102a16eb9, sig_xchg_state_1, NULL,
+        sizeof sig_xchg_state_1, 5, 0x87, 0x89, 0, 0, NULL},
+    [SITE_XCHG_STATE_2] = {
+        "XCHG_STATE_2", SITE_LAYER_XCHG, SITE_KIND_BYTE_PATCH,
+        SITE_GROUP_NONE, 0x102a16edd, sig_xchg_state_2, NULL,
+        sizeof sig_xchg_state_2, 5, 0x87, 0x89, 0, 0, NULL},
+};
+
+static site_resolution g_res[SITE_COUNT];
+static site_override g_overrides[SITE_MAX_OVERRIDES];
+static int g_override_count;
+static int g_initialized;
+static int g_stream_group_off;
+
+// ---------------------------------------------------------------------------
+// accessors
+// ---------------------------------------------------------------------------
+
+const site_desc *hoi4_shim_site(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return NULL;
+    return &g_table[id];
+}
+
+int hoi4_shim_site_count(void) {
+    return SITE_COUNT;
+}
+
+site_resolution *hoi4_shim_site_resolution(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return NULL;
+    return &g_res[id];
+}
+
+void hoi4_shim_sites_set_thunk(int id, void *thunk) {
+    if (id >= 0 && id < SITE_COUNT)
+        g_table[id].thunk = thunk;
+}
+
+int hoi4_shim_site_is_resolved(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return 0;
+    return g_res[id].status == SITE_RES_HINT || g_res[id].status == SITE_RES_SCAN;
+}
+
+int hoi4_shim_any_site_resolved(void) {
+    for (int i = 0; i < SITE_COUNT; i++) {
+        if (g_res[i].status == SITE_RES_HINT || g_res[i].status == SITE_RES_SCAN)
+            return 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// masked signature matching / scanning
+// ---------------------------------------------------------------------------
+
+int hoi4_shim_sig_match(const unsigned char *p, const unsigned char *sig,
+                       const unsigned char *mask, size_t len) {
+    if (!p || !sig || !len)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char m = mask ? mask[i] : 0xFF;
+        if ((p[i] & m) != (sig[i] & m))
+            return 0;
+    }
+    return 1;
+}
+
+size_t hoi4_shim_scan_masked(const unsigned char *base, size_t len,
+                            const unsigned char *sig, const unsigned char *mask,
+                            size_t sig_len, uintptr_t *out_off) {
+    if (!base || !sig || !sig_len || len < sig_len)
+        return 0;
+
+    // Anchor on the first exact byte so the common case is a memchr pass
+    // instead of a full compare at every offset.
+    size_t anchor = 0;
+    while (anchor < sig_len && mask && mask[anchor] == 0x00)
+        anchor++;
+    if (anchor >= sig_len)
+        anchor = 0; // all-wildcard signature: no useful anchor
+
+    size_t count = 0;
+    size_t pos = 0;
+    while (pos + sig_len <= len) {
+        const unsigned char *hit =
+            (const unsigned char *)memchr(base + pos + anchor, sig[anchor],
+                                          len - (pos + anchor) - (sig_len - anchor) + 1);
+        if (!hit)
+            break;
+        size_t off = (size_t)(hit - base) - anchor;
+        if (hoi4_shim_sig_match(base + off, sig, mask, sig_len)) {
+            if (count == 0 && out_off)
+                *out_off = (uintptr_t)off;
+            count++;
+            if (count >= 2)
+                break;
+        }
+        pos = off + 1;
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// Mach-O helpers
+// ---------------------------------------------------------------------------
+
+static const struct mach_header_64 *main_header(void) {
+    // Under Rosetta 2 with DYLD_INSERT_LIBRARIES, image index 0 can be the
+    // inserted dylib rather than the main executable.  This API always returns
+    // the real main image.
+    const struct mach_header_64 *mh =
+        (const struct mach_header_64 *)_NSGetMachExecuteHeader();
+    if (!mh || mh->magic != MH_MAGIC_64)
+        return NULL;
+    return mh;
+}
+
+static intptr_t main_slide(void) {
+    const struct mach_header_64 *mh = main_header();
+    if (!mh)
+        return 0;
+    // The mach header sits at the start of __TEXT, so its slid address minus
+    // the segment's unslid vmaddr is the image slide.
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg =
+                (const struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, "__TEXT", 6) == 0)
+                return (intptr_t)((uintptr_t)mh - (uintptr_t)seg->vmaddr);
+        }
+        p += lc->cmdsize;
+    }
+    return 0;
+}
+
+// Is [vmaddr, vmaddr+span) inside a segment carrying `prot`?  `prot` is
+// VM_PROT_READ for "mapped" and VM_PROT_EXECUTE for "code".
+//
+// The load-command pointer advances before any `continue`: a skipped command
+// (__PAGEZERO is always first and never readable) must not stall the walk, or
+// every later segment is invisible.
+static int segment_contains(const struct mach_header_64 *mh, uintptr_t vmaddr,
+                            size_t span, uint32_t prot) {
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmdsize < sizeof *lc)
+            return 0;
+        p += lc->cmdsize;
+        if (lc->cmd != LC_SEGMENT_64)
+            continue;
+        const struct segment_command_64 *seg =
+            (const struct segment_command_64 *)lc;
+        // __PAGEZERO spans the low 4 GB but is not mapped: never treat it as
+        // readable, or a bad hint/override would fault on read.
+        if (!(seg->initprot & prot))
+            continue;
+        uintptr_t start = (uintptr_t)seg->vmaddr;
+        uintptr_t end = start + (uintptr_t)seg->vmsize;
+        if (vmaddr >= start && vmaddr + span <= end)
+            return 1;
+    }
+    return 0;
+}
+
+int hoi4_shim_unslid_in_main_image(uintptr_t vmaddr, size_t span) {
+    const struct mach_header_64 *mh = main_header();
+    return mh ? segment_contains(mh, vmaddr, span, VM_PROT_READ) : 0;
+}
+
+// A hook/patch target must be executable code, not merely mapped data.
+static int unslid_executable(uintptr_t vmaddr, size_t span) {
+    const struct mach_header_64 *mh = main_header();
+    return mh ? segment_contains(mh, vmaddr, span, VM_PROT_EXECUTE) : 0;
+}
+
+// Test-only: resolve a hint in a synthetic flat Mach-O image where a buffer
+// offset equals its vmaddr.  The shim's hint path is exactly "executable
+// segment contains hint AND the signature matches at hint", so this exercises
+// the segment walk and the matcher together without a real game image.
+int hoi4_shim_test_hint(const void *image, size_t len, uintptr_t hint,
+                        const unsigned char *sig, const unsigned char *mask,
+                        size_t sig_len) {
+    if (!image || !sig || !sig_len || len < sizeof(struct mach_header_64))
+        return 0;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)image;
+    if (mh->magic != MH_MAGIC_64)
+        return 0;
+    if (hint > len || sig_len > len - hint)
+        return 0;
+    if (!segment_contains(mh, hint, sig_len, VM_PROT_EXECUTE))
+        return 0;
+    return hoi4_shim_sig_match((const unsigned char *)image + hint, sig, mask,
+                               sig_len);
+}
+
+// Slid [base, base+len) of the main image's executable __TEXT segment.
+static int exec_text_range(uintptr_t *base, size_t *len) {
+    const struct mach_header_64 *mh = main_header();
+    if (!mh)
+        return 0;
+    intptr_t slide = main_slide();
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg =
+                (const struct segment_command_64 *)lc;
+            if ((seg->initprot & VM_PROT_EXECUTE) &&
+                strncmp(seg->segname, "__TEXT", 6) == 0) {
+                *base = (uintptr_t)seg->vmaddr + (uintptr_t)slide;
+                *len = (size_t)seg->vmsize;
+                return 1;
+            }
+        }
+        p += lc->cmdsize;
+    }
+    return 0;
+}
+
+static int image_uuid(unsigned char out[16]) {
+    const struct mach_header_64 *mh = main_header();
+    if (!mh)
+        return 0;
+    const uint8_t *p = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmd == LC_UUID) {
+            memcpy(out, ((const struct uuid_command *)lc)->uuid, 16);
+            return 1;
+        }
+        p += lc->cmdsize;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// version fingerprint (LC_UUID + Info.plist version/build, when present)
+// ---------------------------------------------------------------------------
+
+static char g_uuid[40];
+static char g_version[64];
+static char g_build[64];
+
+static void read_fingerprint(void) {
+    unsigned char uuid[16];
+    if (image_uuid(uuid)) {
+        snprintf(g_uuid, sizeof g_uuid,
+                 "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-"
+                 "%02X%02X%02X%02X%02X%02X",
+                 uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6],
+                 uuid[7], uuid[8], uuid[9], uuid[10], uuid[11], uuid[12],
+                 uuid[13], uuid[14], uuid[15]);
+    } else {
+        snprintf(g_uuid, sizeof g_uuid, "unknown");
+    }
+
+    char exe[1024];
+    uint32_t sz = sizeof exe;
+    char plist[1200];
+    plist[0] = 0;
+    if (_NSGetExecutablePath(exe, &sz) == 0) {
+        char *app = strstr(exe, ".app/");
+        if (app) {
+            size_t n = (size_t)(app - exe) + 4;
+            snprintf(plist, sizeof plist, "%.*s/Contents/Info.plist", (int)n, exe);
+        }
+    }
+
+    g_version[0] = 0;
+    g_build[0] = 0;
+    if (plist[0]) {
+        FILE *f = fopen(plist, "rb");
+        if (f) {
+            char buf[16384];
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            const char *keys[2] = {"<key>CFBundleShortVersionString</key>",
+                                  "<key>CFBundleVersion</key>"};
+            char *dsts[2] = {g_version, g_build};
+            size_t caps[2] = {sizeof g_version, sizeof g_build};
+            for (int i = 0; i < 2; i++) {
+                const char *k = strstr(buf, keys[i]);
+                if (!k)
+                    continue;
+                const char *s = strstr(k, "<string>");
+                const char *e = s ? strstr(s, "</string>") : NULL;
+                if (!s || !e)
+                    continue;
+                s += 8;
+                size_t len = (size_t)(e - s);
+                if (len >= caps[i])
+                    len = caps[i] - 1;
+                memcpy(dsts[i], s, len);
+                dsts[i][len] = 0;
+            }
+        }
+    }
+    if (!g_version[0])
+        snprintf(g_version, sizeof g_version, "unknown");
+    if (!g_build[0])
+        snprintf(g_build, sizeof g_build, "unknown");
+}
+
+// ---------------------------------------------------------------------------
+// sites.ini
+// ---------------------------------------------------------------------------
+
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+        s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n'))
+        *--e = 0;
+    return s;
+}
+
+int hoi4_shim_parse_sites_ini(const char *text, site_override *out, int max) {
+    if (!text || !out || max <= 0)
+        return -1;
+
+    int count = 0;
+    site_override *cur = NULL;
+    const char *p = text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        char line[512];
+        if (n >= sizeof line)
+            n = sizeof line - 1;
+        memcpy(line, p, n);
+        line[n] = 0;
+        p = eol ? eol + 1 : p + strlen(p);
+
+        char *s = trim(line);
+        if (!*s || *s == '#' || *s == ';')
+            continue;
+
+        if (*s == '[') {
+            char *close = strchr(s, ']');
+            if (!close)
+                continue;
+            *close = 0;
+            char *name = trim(s + 1);
+            if (!*name)
+                continue;
+            cur = NULL;
+            for (int i = 0; i < count; i++) {
+                if (strcmp(out[i].name, name) == 0) {
+                    cur = &out[i];
+                    break;
+                }
+            }
+            if (!cur && count < max) {
+                cur = &out[count++];
+                memset(cur, 0, sizeof *cur);
+                snprintf(cur->name, sizeof cur->name, "%s", name);
+                cur->enabled = -1;
+            }
+            continue;
+        }
+
+        if (!cur)
+            continue;
+        char *eq = strchr(s, '=');
+        if (!eq)
+            continue;
+        *eq = 0;
+        char *key = trim(s);
+        char *val = trim(eq + 1);
+        if (strcasecmp(key, "enabled") == 0) {
+            if (strcasecmp(val, "0") == 0 || strcasecmp(val, "false") == 0 ||
+                strcasecmp(val, "no") == 0)
+                cur->enabled = 0;
+            else if (strcasecmp(val, "1") == 0 || strcasecmp(val, "true") == 0 ||
+                     strcasecmp(val, "yes") == 0)
+                cur->enabled = 1;
+        } else if (strcasecmp(key, "vmaddr") == 0) {
+            char *end = NULL;
+            unsigned long long v = strtoull(val, &end, 0);
+            if (end && end != val) {
+                cur->vmaddr = (uintptr_t)v;
+                cur->has_vmaddr = 1;
+            }
+        }
+    }
+    return count;
+}
+
+static void mkdir_parents(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    char *slash = strrchr(tmp, '/');
+    if (!slash)
+        return;
+    *slash = 0;
+    for (char *q = tmp + 1; *q; q++) {
+        if (*q == '/') {
+            *q = 0;
+            mkdir(tmp, 0755);
+            *q = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static void write_template(const char *path) {
+    mkdir_parents(path);
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fputs(
+        "# hoi4-shim site table overrides\n"
+        "#\n"
+        "# One section per site.  Unknown sites and keys are ignored.\n"
+        "# Values here are defaults: HOI4_SHIM_ZLIB and HOI4_SHIM_PATCH_XCHG\n"
+        "# (when set) take precedence over 'enabled'.\n"
+        "#\n"
+        "# enabled = 0|1     disable/enable one site\n"
+        "# vmaddr  = 0x...   try this unslid address before scanning\n"
+        "#\n"
+        "# zlib (near-5 hooks):\n"
+        "#   inflateInit2_ inflate inflateEnd deflateInit2_ deflate deflateEnd\n"
+        "#   crc32 adler32 deflateResetKeep inflateReset\n"
+        "# byte patches:\n"
+        "#   XCHG_STATE_1 XCHG_STATE_2\n"
+        "#\n"
+        "# [inflateInit2_]\n"
+        "# enabled = 1\n"
+        "# vmaddr = 0x102992090\n",
+        f);
+    fclose(f);
+}
+
+static void load_config(void) {
+    const char *override_path = getenv("HOI4_SHIM_SITES_INI");
+    const char *home = getenv("HOME");
+    char path[1024];
+
+    if (override_path && *override_path) {
+        snprintf(path, sizeof path, "%s", override_path);
+    } else if (home && *home) {
+        snprintf(path, sizeof path,
+                 "%s/Library/Application Support/hoi4-shim/sites.ini", home);
+    } else {
+        return;
+    }
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        // Only create the default config, never a caller-supplied path.
+        if (!override_path || !*override_path)
+            write_template(path);
+        return;
+    }
+    char text[65536];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    g_override_count = hoi4_shim_parse_sites_ini(text, g_overrides,
+                                                 SITE_MAX_OVERRIDES);
+    if (g_override_count < 0)
+        g_override_count = 0;
+}
+
+static site_override *find_override(const char *name) {
+    for (int i = 0; i < g_override_count; i++) {
+        if (strcmp(g_overrides[i].name, name) == 0)
+            return &g_overrides[i];
+    }
+    return NULL;
+}
+
+// ---------------------------------------------------------------------------
+// resolution
+// ---------------------------------------------------------------------------
+
+static int layer_env(int layer) {
+    const char *e = getenv(layer == SITE_LAYER_ZLIB ? "HOI4_SHIM_ZLIB"
+                                                    : "HOI4_SHIM_PATCH_XCHG");
+    if (!e)
+        return -1;
+    return atoi(e) != 0;
+}
+
+static int effective_enabled(const site_desc *d, site_override *ov) {
+    int enabled = 1;
+    if (ov && ov->enabled >= 0)
+        enabled = ov->enabled;
+    int env = layer_env(d->layer);
+    if (env >= 0)
+        enabled = env; // env takes precedence
+    return enabled;
+}
+
+static int g_any_hint_in_image;
+
+static void resolve_site(int id, site_override *ov, int enabled) {
+    const site_desc *d = &g_table[id];
+    site_resolution *r = &g_res[id];
+    memset(r, 0, sizeof *r);
+    if (!enabled) {
+        r->status = SITE_RES_DISABLED;
+        return;
+    }
+
+    uintptr_t hint = (ov && ov->has_vmaddr) ? ov->vmaddr : d->vmaddr_hint;
+    intptr_t slide = main_slide();
+    if (hint && unslid_executable(hint, d->window_len)) {
+        g_any_hint_in_image = 1;
+        const unsigned char *p = (const unsigned char *)(slide + (intptr_t)hint);
+        if (hoi4_shim_sig_match(p, d->sig, d->mask, d->window_len)) {
+            r->status = SITE_RES_HINT;
+            r->vmaddr = hint;
+            r->target = (void *)p;
+            return;
+        }
+    }
+
+    uintptr_t base = 0;
+    size_t len = 0;
+    if (!exec_text_range(&base, &len)) {
+        r->status = SITE_RES_MISS;
+        return;
+    }
+    uintptr_t off = 0;
+    size_t n = hoi4_shim_scan_masked((const unsigned char *)base, len, d->sig,
+                                    d->mask, d->window_len, &off);
+    r->matches = (unsigned)n;
+    if (n == 1) {
+        r->status = SITE_RES_SCAN;
+        r->target = (void *)(base + off);
+        r->vmaddr = (uintptr_t)((intptr_t)(base + off) - slide);
+    } else if (n == 0) {
+        r->status = SITE_RES_MISS;
+    } else {
+        r->status = SITE_RES_AMBIGUOUS;
+    }
+}
+
+// A partial stream-state group would let native init meet zlib-ng process (or
+// the reverse), so one unresolved member disables the whole group.
+static void apply_group_rule(void) {
+    int ok = 1;
+    int any_enabled = 0;
+    for (int i = 0; i < SITE_COUNT; i++) {
+        if (g_table[i].group != SITE_GROUP_STREAM)
+            continue;
+        site_status s = g_res[i].status;
+        if (s != SITE_RES_DISABLED)
+            any_enabled = 1;
+        if (s != SITE_RES_HINT && s != SITE_RES_SCAN)
+            ok = 0;
+    }
+    if (ok || !any_enabled)
+        return;
+    g_stream_group_off = 1;
+    for (int i = 0; i < SITE_COUNT; i++) {
+        if (g_table[i].group == SITE_GROUP_STREAM &&
+            (g_res[i].status == SITE_RES_HINT || g_res[i].status == SITE_RES_SCAN))
+            g_res[i].status = SITE_RES_GROUP_OFF;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// logging
+// ---------------------------------------------------------------------------
+
+static void log_resolution(void) {
+    const char *stats = getenv("HOI4_SHIM_SITES_STATS");
+    int verbose = stats && atoi(stats) != 0;
+    int interesting = verbose || g_any_hint_in_image;
+    for (int i = 0; i < SITE_COUNT && !interesting; i++) {
+        site_status s = g_res[i].status;
+        if (s == SITE_RES_SCAN || s == SITE_RES_AMBIGUOUS ||
+            s == SITE_RES_GROUP_OFF)
+            interesting = 1;
+    }
+    if (!interesting)
+        return;
+
+    hoi4_log(HOI4_LOG_DEBUG, "sites: uuid=%s version=%s build=%s\n", g_uuid,
+             g_version, g_build);
+
+    int hint = 0, scan = 0, miss = 0, disabled = 0, group_off = 0;
+    for (int i = 0; i < SITE_COUNT; i++) {
+        const site_desc *d = &g_table[i];
+        const site_resolution *r = &g_res[i];
+        switch (r->status) {
+        case SITE_RES_HINT:
+            hint++;
+            if (verbose)
+                hoi4_log(HOI4_LOG_DEBUG, "sites: %s: hint 0x%lx\n", d->name,
+                         (unsigned long)r->vmaddr);
+            break;
+        case SITE_RES_SCAN:
+            scan++;
+            hoi4_log(HOI4_LOG_INFO, "sites: %s: scan 0x%lx\n", d->name,
+                     (unsigned long)r->vmaddr);
+            break;
+        case SITE_RES_MISS:
+            miss++;
+            hoi4_log(HOI4_LOG_INFO, "sites: %s: miss (no match)\n", d->name);
+            break;
+        case SITE_RES_AMBIGUOUS:
+            miss++;
+            hoi4_log(HOI4_LOG_WARN, "sites: %s: miss (%u matches)\n", d->name,
+                     r->matches);
+            break;
+        case SITE_RES_DISABLED:
+            disabled++;
+            break;
+        case SITE_RES_GROUP_OFF:
+            group_off++;
+            break;
+        default:
+            break;
+        }
+    }
+    if (g_stream_group_off)
+        hoi4_log(HOI4_LOG_WARN,
+                 "sites: stream group off (one member unresolved)\n");
+    hoi4_log(HOI4_LOG_INFO,
+             "sites: %d sites hint=%d scan=%d miss=%d disabled=%d group_off=%d\n",
+             SITE_COUNT, hint, scan, miss, disabled, group_off);
+}
+
+// ---------------------------------------------------------------------------
+// run summary
+// ---------------------------------------------------------------------------
+
+void hoi4_shim_report_sites(FILE *f) {
+    fprintf(f, "game:    uuid=%s version=%s build=%s\n", g_uuid, g_version,
+            g_build);
+    int hint = 0, scan = 0, miss = 0, disabled = 0, group_off = 0;
+    for (int i = 0; i < SITE_COUNT; i++) {
+        switch (g_res[i].status) {
+        case SITE_RES_HINT: hint++; break;
+        case SITE_RES_SCAN: scan++; break;
+        case SITE_RES_MISS:
+        case SITE_RES_AMBIGUOUS: miss++; break;
+        case SITE_RES_DISABLED: disabled++; break;
+        case SITE_RES_GROUP_OFF: group_off++; break;
+        default: break;
+        }
+    }
+    fprintf(f, "sites:   hint=%d scan=%d miss=%d disabled=%d group_off=%d\n",
+            hint, scan, miss, disabled, group_off);
+    for (int i = 0; i < SITE_COUNT; i++) {
+        const site_resolution *r = &g_res[i];
+        const char *s = "none";
+        switch (r->status) {
+        case SITE_RES_HINT: s = "hint"; break;
+        case SITE_RES_SCAN: s = "scan"; break;
+        case SITE_RES_MISS: s = "miss"; break;
+        case SITE_RES_AMBIGUOUS: s = "ambiguous"; break;
+        case SITE_RES_DISABLED: s = "disabled"; break;
+        case SITE_RES_GROUP_OFF: s = "group_off"; break;
+        default: break;
+        }
+        fprintf(f, "         %-18s %-9s 0x%lx\n", g_table[i].name, s,
+                (unsigned long)r->vmaddr);
+    }
+}
+
+void hoi4_shim_sites_init(void) {
+    if (g_initialized)
+        return;
+    g_initialized = 1;
+
+    load_config();
+    read_fingerprint();
+
+    for (int i = 0; i < SITE_COUNT; i++) {
+        site_override *ov = find_override(g_table[i].name);
+        resolve_site(i, ov, effective_enabled(&g_table[i], ov));
+    }
+    apply_group_rule();
+    log_resolution();
+}

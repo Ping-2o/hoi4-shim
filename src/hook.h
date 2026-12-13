@@ -1,0 +1,58 @@
+// Runtime zlib redirect layer for hoi4-shim.
+//
+// The game statically links zlib 1.2.8.  We patch the entry of each zlib
+// entry point with a 5-byte relative JMP to a thunk that calls zlib-ng
+// (built with ZLIB_COMPAT=ON and linked into this dylib).
+
+#ifndef HOI4_SHIM_HOOK_H
+#define HOI4_SHIM_HOOK_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sites.h"
+
+// One slot per redirected entry point.  The order is part of the offline
+// test's ABI (test/test_hook.c uses the same enum).  The ids are the zlib
+// entries of the central site table.
+enum hz_hook_id {
+    HZ_INFLATE_INIT2 = SITE_INFLATE_INIT2,
+    HZ_INFLATE = SITE_INFLATE,
+    HZ_INFLATE_END = SITE_INFLATE_END,
+    HZ_DEFLATE_INIT2 = SITE_DEFLATE_INIT2,
+    HZ_DEFLATE = SITE_DEFLATE,
+    HZ_DEFLATE_END = SITE_DEFLATE_END,
+    HZ_CRC32 = SITE_CRC32,
+    HZ_ADLER32 = SITE_ADLER32,
+    HZ_DEFLATE_RESET_KEEP = SITE_DEFLATE_RESET_KEEP,
+    HZ_INFLATE_RESET = SITE_INFLATE_RESET,
+    HZ_HOOK_COUNT = SITE_INFLATE_RESET + 1
+};
+
+// Offline test entry point, exported from shim.dylib.
+//
+// Installs the thunk for `which` at `target`.  The first `expect_len` bytes at
+// target must equal `expect`; `copy_len` bytes (whole instructions, >= 5) are
+// relocated into an executable trampoline so the native function stays
+// callable for streams that were not initialised by zlib-ng.
+//
+// Returns 0 on success, -1 on bad arguments / byte mismatch, -2 if already
+// hooked, -3 if the page could not be made writable or the trampoline could
+// not be created.
+int hoi4_shim_test_hook(int which, void *target, const unsigned char *expect,
+                       size_t expect_len, size_t copy_len);
+
+// Rewrite one byte of executable text.
+//
+// The expect_len bytes at target must equal `expect` and target[patch_off] must
+// equal `from`; only then is target[patch_off] set to `to`.  The page is made
+// writable with VM_PROT_COPY exactly like the near-5 hooks, and restored to RX.
+//
+// Returns 0 on success, -1 on bad arguments, -2 on a window mismatch, -3 if the
+// byte at patch_off is not `from`, -4 if the page could not be made writable
+// (or another thread is executing main-image text).
+int hoi4_shim_patch_text_byte(void *target, const unsigned char *expect,
+                             size_t expect_len, size_t patch_off,
+                             unsigned char from, unsigned char to);
+
+#endif // HOI4_SHIM_HOOK_H

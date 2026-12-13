@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# build output
+build/
+dist/
+*.dylib
+*.o
+hoi4-shim-doctor
+test_prog
+test_hook
+test_alloc
+test_patch
+test_sites
+testfile
+
+# fetched third-party sources (Makefile re-fetches them)
+third_party/mimalloc/
+third_party/zlib-ng/
+third_party/*-build/
