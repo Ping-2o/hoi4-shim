@@ -53,11 +53,25 @@ do
 done
 
 if [ ! -f "$DEST/config" ]; then
-    {
-        echo "# hoi4-shim launcher configuration"
-        echo "# Path to Hearts of Iron IV.app (Steam or direct install)."
-        echo "GAME_APP=${GAME_APP:-/Applications/hoi4.app}"
-    } > "$DEST/config"
+    if [ -f "$HERE/config" ]; then
+        # Ship the commented template with the detected game path.
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                GAME_APP=*)
+                    printf 'GAME_APP=%s\n' "${GAME_APP:-/Applications/hoi4.app}"
+                    ;;
+                *)
+                    printf '%s\n' "$line"
+                    ;;
+            esac
+        done < "$HERE/config" > "$DEST/config"
+    else
+        {
+            echo "# hoi4-shim launcher configuration"
+            echo "# Path to Hearts of Iron IV.app (Steam or direct install)."
+            echo "GAME_APP=${GAME_APP:-/Applications/hoi4.app}"
+        } > "$DEST/config"
+    fi
 fi
 
 rm -rf "$APPS/HOI4 Shim.app"

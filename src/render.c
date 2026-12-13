@@ -258,8 +258,9 @@ __attribute__((constructor)) static void render_init(void) {
     g_stats = env_flag("HOI4_SHIM_RENDER_STATS", 0);
     g_rollback_at_exit = env_flag("HOI4_SHIM_RENDER_ROLLBACK", 0);
 
+    // Off by default: the 1946 profile has no clean A/B yet (docs/PROFILE_1946.md).
     const char *e = getenv("HOI4_SHIM_PATCH_RENDER");
-    g_enabled = e && *e ? atoi(e) != 0 : 1;
+    g_enabled = e && *e ? atoi(e) != 0 : 0;
 
     hoi4_shim_sites_init();
     // The thunks are assigned even when the layer is disabled: the offline

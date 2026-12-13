@@ -6,6 +6,10 @@
 #
 # Configuration (optional): ~/Library/Application Support/hoi4-shim/config
 #   GAME_APP=/path/to/hoi4.app
+#   HOI4_SHIM_PATCH_RENDER=0
+#   HOI4_SHIM_CPUS=4
+# One KEY=VALUE per line; '#' starts a comment.  Only GAME_APP and known
+# HOI4_SHIM_* keys are exported to the game.
 #
 # All arguments are passed through to the game binary.
 
@@ -21,14 +25,48 @@ dialog() {
     /usr/bin/osascript -e "display dialog \"$msg\" with title \"HOI4 Shim\" buttons {\"OK\"} default button \"OK\" with icon stop" >/dev/null 2>&1 || true
 }
 
-# --- read GAME_APP from the config (last assignment wins) -------------------
+# --- read the config (last assignment wins) --------------------------------
+# Generic KEY=VALUE parser.  GAME_APP selects the bundle; only the known
+# HOI4_SHIM_* knobs below are exported, so a typo or an unrelated variable in
+# the file can never leak into the game's environment.
 GAME_APP=""
 if [ -f "$CONFIG" ]; then
-    GAME_APP=$(sed -n 's/^[[:space:]]*GAME_APP[[:space:]]*=[[:space:]]*//p' "$CONFIG" | tail -n 1 | sed 's/[[:space:]]*$//')
-    case "$GAME_APP" in
-        \"*\") GAME_APP=${GAME_APP#\"}; GAME_APP=${GAME_APP%\"} ;;
-        \'*\') GAME_APP=${GAME_APP#\'}; GAME_APP=${GAME_APP%\'} ;;
-    esac
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | tr -d '\r')
+        entry=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$entry" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key=${entry%%=*}
+        val=${entry#*=}
+        key=$(printf '%s' "$key" | tr -d '[:space:]')
+        val=$(printf '%s' "$val" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$val" in
+            \"*\") val=${val#\"}; val=${val%\"} ;;
+            \'*\') val=${val#\'}; val=${val%\'} ;;
+        esac
+        if [ "$key" = "GAME_APP" ]; then
+            GAME_APP=$val
+            continue
+        fi
+        case "$key" in
+            HOI4_SHIM_STAT|HOI4_SHIM_CPUS|HOI4_SHIM_STATS|HOI4_SHIM_ZLIB| \
+            HOI4_SHIM_ZLIB_STATS|HOI4_SHIM_MIMALLOC| \
+            HOI4_SHIM_MIMALLOC_STATS|HOI4_SHIM_PATCH_XCHG| \
+            HOI4_SHIM_PATCH_WORKER|HOI4_SHIM_PATCH_PEACE| \
+            HOI4_SHIM_PATCH_RENDER|HOI4_SHIM_PATCH_STATS| \
+            HOI4_SHIM_PEACE_STATS|HOI4_SHIM_RENDER_FPS| \
+            HOI4_SHIM_RENDER_QUIET_FPS|HOI4_SHIM_RENDER_TICK_MS| \
+            HOI4_SHIM_RENDER_INPUT_MS|HOI4_SHIM_RENDER_QUIET| \
+            HOI4_SHIM_RENDER_QUIET_MS|HOI4_SHIM_RENDER_ROLLBACK| \
+            HOI4_SHIM_RENDER_STATS|HOI4_SHIM_LOG|HOI4_SHIM_LOG_LEVEL| \
+            HOI4_SHIM_REPORT|HOI4_SHIM_SITES_INI|HOI4_SHIM_SITES_STATS)
+                export "$key=$val"
+                ;;
+        esac
+    done < "$CONFIG"
 fi
 
 # --- fall back to the usual install locations ------------------------------

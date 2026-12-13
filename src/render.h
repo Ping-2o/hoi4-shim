@@ -20,7 +20,8 @@
 //   full     (paused / speed 1-3)        no cap (draw every frame)
 //
 // Env:
-//   HOI4_SHIM_PATCH_RENDER=0|1        enable/disable the layer (default 1)
+//   HOI4_SHIM_PATCH_RENDER=0|1        enable/disable the layer (default 0:
+//                                     no clean A/B yet, see docs/PROFILE_1946.md)
 //   HOI4_SHIM_RENDER_FPS             active cap (default 30)
 //   HOI4_SHIM_RENDER_QUIET_FPS       quiet cap (default 15)
 //   HOI4_SHIM_RENDER_TICK_MS         tick-active window (default 80)

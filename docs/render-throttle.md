@@ -1,6 +1,7 @@
 # Render throttle (dynamic frame skipping)
 
-`HOI4_SHIM_PATCH_RENDER=1` (the default) caps the visual frame rate while the
+`HOI4_SHIM_PATCH_RENDER=1` (off by default until a clean A/B, see
+[PROFILE_1946.md](PROFILE_1946.md)) caps the visual frame rate while the
 simulation is running, and keeps full rate when it is not.  It never reads the
 game's speed or pause variables: it infers "time is running" from a hook on the
 hourly simulation tick and "the user is here" from hooks on SDL's Cocoa input
@@ -89,7 +90,7 @@ full mode.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HOI4_SHIM_PATCH_RENDER=0` | `1` | Disable the whole layer |
+| `HOI4_SHIM_PATCH_RENDER=1` | `0` | Enable the whole layer |
 | `HOI4_SHIM_RENDER_FPS` | `30` | Active-mode cap |
 | `HOI4_SHIM_RENDER_QUIET_FPS` | `15` | Quiet-mode cap |
 | `HOI4_SHIM_RENDER_TICK_MS` | `80` | "Time is running" window |
@@ -126,7 +127,7 @@ entries, `boost` counts frames drawn because of the input boost.
 * `test/test_hook.c` installs `RENDER_FRAME` on a synthetic stub and verifies
   both paths: the draw path returns the body's sentinel, the skip path returns
   early without entering the body, and the input boost draws again.
-* `make doctor --game <hoi4.app>` resolves all 18 sites as `hint`.
+* `make doctor --game <hoi4.app>` resolves all 21 sites as `hint`.
 
 ## In-game A/B check
 

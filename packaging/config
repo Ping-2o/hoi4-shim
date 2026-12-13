@@ -1,3 +1,68 @@
 # hoi4-shim launcher configuration
+#
+# One KEY=VALUE per line.  Blank lines and lines starting with '#' are
+# ignored.  Only GAME_APP and known HOI4_SHIM_* keys are applied; anything
+# else in this file is ignored.
+
 # Path to Hearts of Iron IV.app (Steam or direct install).
 GAME_APP=/Applications/hoi4.app
+
+# ---------------------------------------------------------------------------
+# Patch layers
+#
+# Every line below is commented out, so the shim's built-in default applies.
+# Uncomment a line to override it for launches from HOI4 Shim.app.  The value
+# shown after '=' is the current default.
+# ---------------------------------------------------------------------------
+
+# Render throttle: cap the visual frame rate while the simulation runs.
+# Default 0 - the 1946 profile has no clean A/B yet (docs/PROFILE_1946.md).
+# HOI4_SHIM_PATCH_RENDER=0
+
+# Peace-conference batching: one theatre rebuild per peace round.
+# Default 0 - the in-game replay test has not been run.
+# HOI4_SHIM_PATCH_PEACE=0
+
+# Worker ref-transfer patches (CTaskThread::Run lock inc/dec removal).
+# Default 1 - validated by live runs.
+# HOI4_SHIM_PATCH_WORKER=1
+
+# xchg -> mov state-release patches.  Default 1 - validated by live runs.
+# HOI4_SHIM_PATCH_XCHG=1
+
+# zlib-ng redirect with per-stream ownership.  Default 1.
+# HOI4_SHIM_ZLIB=1
+
+# mimalloc zone with foreign-pointer forwarding.  Default 1.
+# HOI4_SHIM_MIMALLOC=1
+
+# stat/lstat/access cache for read-only game paths.  Default 1.
+# HOI4_SHIM_STAT=1
+
+# Worker threads / CPU clamp.  Default: the performance-core count.
+# HOI4_SHIM_CPUS=4
+
+# ---------------------------------------------------------------------------
+# Optional tuning and diagnostics
+# ---------------------------------------------------------------------------
+
+# Render throttle tuning (only used when HOI4_SHIM_PATCH_RENDER=1).
+# HOI4_SHIM_RENDER_FPS=30
+# HOI4_SHIM_RENDER_QUIET=0
+# HOI4_SHIM_RENDER_QUIET_FPS=15
+
+# Per-layer counters and the end-of-run summary.
+# HOI4_SHIM_STATS=1
+# HOI4_SHIM_PEACE_STATS=1
+# HOI4_SHIM_RENDER_STATS=1
+# HOI4_SHIM_PATCH_STATS=1
+
+# 0 never writes last-run.txt, 1 always writes it (default: only in game).
+# HOI4_SHIM_REPORT=0
+
+# Logging: error, warn, info, debug or trace; 0 disables the log file.
+# HOI4_SHIM_LOG_LEVEL=info
+# HOI4_SHIM_LOG=0
+
+# Per-site overrides live in sites.ini; this points at a different file.
+# HOI4_SHIM_SITES_INI=/path/to/sites.ini

@@ -18,7 +18,20 @@ code untouched) when the running game build does not match.
 | mimalloc | Installs the mimalloc malloc zone and wraps its entry points | Faster allocation, and foreign pointers are forwarded to their owning zone |
 | xchg patch | Rewrites two `xchg` state-release stores to plain `mov` stores | On x86_64 TSO a `mov` store is already a release store; `xchg` is a locked operation |
 | worker patch | Removes the mutex-protected `lock inc/dec` reference transfer in `CTaskThread::Run` | The consumer can take the queue slot's reference directly; two locked ops per task become none |
+| peace batching | Holds one refcounted theatre rebuild across `CPeaceConference::vFunc_5`, releasing it on every exit | The rebuild fires per treaty/state flip; batching makes it once per peace round |
 | render throttle | Caps the visual frame rate while the simulation is running (30 FPS), boosts on input, keeps full rate when paused; optional 15 FPS quiet mode | The render stage costs ~28% of the main thread at speed 5; skipping half its frames removes about half of that without touching input or audio |
+
+### Feature status
+
+| Feature | Default | Status |
+|---|---|---|
+| stat cache, CPU clamp, zlib-ng, mimalloc, xchg, worker | on | Enabled in production; validated by live runs |
+| peace batching (`HOI4_SHIM_PATCH_PEACE`) | off | Implemented and unit-tested; the in-game replay test has not been run |
+| render throttle (`HOI4_SHIM_PATCH_RENDER`) | off | Implemented and unit-tested; no clean A/B yet (see [docs/PROFILE_1946.md](docs/PROFILE_1946.md)) |
+
+The two optional layers are off by default because neither has a clean
+before/after measurement yet.  Enable one at a time with the environment
+variable or the launcher config (see [Configuration](#configuration)).
 
 ## Quick start (end user)
 
@@ -69,6 +82,26 @@ It removes the launcher, shim, config and logs.  `sites.ini` is backed up to
 
 ## Configuration
 
+### Launcher config
+
+`~/Library/Application Support/hoi4-shim/config` is read by the launcher app.
+It takes one `KEY=VALUE` per line; blank lines and `#` comments are ignored.
+Only `GAME_APP` and known `HOI4_SHIM_*` keys are exported to the game, so an
+unrelated variable in the file is harmless.  The shipped template lists every
+knob commented out with its default:
+
+```sh
+GAME_APP=/Applications/hoi4.app
+# HOI4_SHIM_PATCH_RENDER=0
+# HOI4_SHIM_PATCH_PEACE=0
+# HOI4_SHIM_PATCH_WORKER=1
+# HOI4_SHIM_PATCH_XCHG=1
+# HOI4_SHIM_ZLIB=1
+# HOI4_SHIM_MIMALLOC=1
+# HOI4_SHIM_STAT=1
+# HOI4_SHIM_CPUS=4
+```
+
 ### sites.ini
 
 `~/Library/Application Support/hoi4-shim/sites.ini` (created on first run):
@@ -100,7 +133,7 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_PATCH_XCHG=0` | `1` | Disable the xchg patches |
 | `HOI4_SHIM_PATCH_WORKER=0` | `1` | Disable the worker ref-transfer patches |
 | `HOI4_SHIM_PATCH_PEACE=1` | `0` | Enable peace-conference batching (needs the replay test) |
-| `HOI4_SHIM_PATCH_RENDER=0` | `1` | Disable the render throttle |
+| `HOI4_SHIM_PATCH_RENDER=1` | `0` | Enable the render throttle (no clean A/B yet) |
 | `HOI4_SHIM_RENDER_FPS` | `30` | Render cap while the simulation runs |
 | `HOI4_SHIM_RENDER_QUIET=1` | off | Drop to 15 FPS after 2 s idle when paused |
 | `HOI4_SHIM_RENDER_STATS=1` | off | Render-throttle counters |
@@ -116,6 +149,24 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_PATCH_STATS=1` | off | Per-site patch counters |
 
 The log file rotates at 2 MB and keeps one backup (`hoi4-shim.log.1`).
+
+## Results
+
+[`docs/PROFILE_1946.md`](docs/PROFILE_1946.md) has the 1946-save profile.
+Short version, speed 5, main thread:
+
+* render/UI-gfx is the largest shim-relevant cost: **28.4%** agent-classified
+  (22.2% by an exact-anchor recount), then AI update 15.8%, Cocoa UI 4.8%,
+  trigger eval 1.5% and supply 0.6%.
+* The render-throttle run measured a render/UI union of **11.1%**, but the
+  sample windows interacted with a capture and the totals differ (670 vs 1366
+  main-thread samples), so it is **not a clean A/B**.
+* Peace batching targets the serial 350-byte vFunc_5 dispatcher and the
+  theatre begin/end bundle; it changes how often the rebuild runs, so no
+  standalone percentage is claimed.
+
+All of these numbers are noisy single-save samples, not a controlled
+benchmark.
 
 ## Diagnostics
 

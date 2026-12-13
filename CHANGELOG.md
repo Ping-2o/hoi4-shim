@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+Productionization.
+
+* Merged the peace-conference and render-throttle branches: the shared site
+  table now has 21 sites (14 zlib/worker/xchg + 3 peace + 4 render), and
+  `SITE_LAYER_PEACE=4` / `SITE_LAYER_RENDER=5` keep both layers distinct.
+* `HOI4_SHIM_PATCH_RENDER` now defaults to `0` (like
+  `HOI4_SHIM_PATCH_PEACE`): neither layer has a clean A/B yet.  Enable either
+  with the environment or the launcher config.
+* The launcher config parses generic `KEY=VALUE` lines, ignores comments and
+  blank lines, and exports only known `HOI4_SHIM_*` keys (plus `GAME_APP`);
+  the shipped template documents every knob and its default.
+* Added `docs/PROFILE_1946.md` (1946 save, speed 5) with measured, classified
+  and uncertain numbers clearly separated.
+* `make test` and the doctor run with `HOI4_SHIM_REPORT=0` so they never
+  overwrite the real `last-run.txt` of a game session.
+
 Peace batching (`HOI4_SHIM_PATCH_PEACE`, default off).
 
 * Added `docs/peace-conference.md`: call-graph analysis of
@@ -14,7 +30,7 @@ Peace batching (`HOI4_SHIM_PATCH_PEACE`, default off).
   (`HOI4_SHIM_PEACE_STATS=1`) and all-or-nothing fail-open installation.
   The in-game replay test has not been run, so the knob stays off.
 
-Render throttle (`HOI4_SHIM_PATCH_RENDER`, default on).
+Render throttle (`HOI4_SHIM_PATCH_RENDER`, default off until a clean A/B).
 
 * Added four near-5 hook sites: `RENDER_FRAME` (`CInGameIdler::Render`,
   `0x100678f00`), `TICK_HOURLY` (`0x1006b8740`), `INPUT_MOUSE`
