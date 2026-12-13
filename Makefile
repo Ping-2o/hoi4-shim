@@ -26,7 +26,7 @@ DOCTOR    := hoi4-shim-doctor
 
 .PHONY: all test dist doctor clean fmt zlib-ng mimalloc
 
-all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render
+all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle
 
 # Fetch zlib-ng only if it is not already vendored under third_party/.
 $(ZNG_DIR)/CMakeLists.txt:
@@ -119,7 +119,7 @@ $(OBJ)/doctor.o: tools/doctor.c src/sites.h | $(OBJ)
 shim.dylib: $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/render.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB) src/exports.txt
 	$(CC) -arch $(ARCH) $(LDFLAGS) -mmacosx-version-min=10.13 \
 	  -Wl,-exported_symbols_list,src/exports.txt \
-	  -o $@ $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/render.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB)
+	  -o $@ $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/render.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB) -lobjc
 
 # Offline support tool: links only the site table, the masked matcher and the
 # logger (no zlib-ng/mimalloc, no runtime hooks).
@@ -148,7 +148,7 @@ test_patch: test/test_patch.c test/test_patch_stubs.S src/patch.h src/hook.h src
 
 # Same runtime resolution as test_hook: hoi4_shim_scan_masked and
 # hoi4_shim_parse_sites_ini live in the shim.
-test_sites: test/test_sites.c src/sites.h
+test_sites: test/test_sites.c src/sites.h src/peace.h
 	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
 	  -o $@ test/test_sites.c -Wl,-undefined,dynamic_lookup
 
@@ -163,6 +163,11 @@ test_render: test/test_render.c src/render.h
 	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
 	  -o $@ test/test_render.c -Wl,-undefined,dynamic_lookup
 
+# ObjC runtime swizzle of a dummy class; helpers resolved from the shim.
+test_swizzle: test/test_swizzle.m src/render.h
+	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
+	  -o $@ test/test_swizzle.m -lobjc -Wl,-undefined,dynamic_lookup
+
 testfile:
 	@echo hello > $@
 
@@ -175,6 +180,7 @@ test: all testfile
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_sites
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_peace
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_PATCH_RENDER=0 ./test_render
+	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_swizzle
 	@tmp=$$(mktemp -d); \
 	HOME=$$tmp HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=1 HOI4_SHIM_STATS=1 \
 	  HOI4_SHIM_LOG_LEVEL=debug \
@@ -207,5 +213,5 @@ fmt:
 	fi
 
 clean:
-	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render testfile
+	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle testfile
 	rm -rf $(OBJ) $(DIST)

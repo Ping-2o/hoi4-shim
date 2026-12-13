@@ -4,8 +4,10 @@
 [PROFILE_1946.md](PROFILE_1946.md)) caps the visual frame rate while the
 simulation is running, and keeps full rate when it is not.  It never reads the
 game's speed or pause variables: it infers "time is running" from a hook on the
-hourly simulation tick and "the user is here" from hooks on SDL's Cocoa input
-translation.
+hourly simulation tick (plus the `CTaskThread::Run` entry, derived from the
+already-resolved `WORKER_INC` site) and "the user is here" from a swizzle of
+`-[NSApplication sendEvent:]`, which sees every mouse move/click/scroll/key
+event.  If AppKit is not loaded the SDL Cocoa mouse/key hooks are the fallback.
 
 All addresses are unslid VM addresses of the 1.17 x86_64 build
 (`LC_UUID D7EC9213-B425-327C-BE2A-2DCF08F369E4`); `fileoff = vmaddr - 0x100000000`.
@@ -111,11 +113,13 @@ rest of the layer keeps working.
 
 ```
 render: drawn=... skipped=... boost=... active=<draw>/<skip> quiet=<draw>/<skip>
-        full=... ticks=... input=...
+        full=... ticks=... input=... tick_stamps=... swizzle=<0|1>
 ```
 
-`ticks` counts hourly-tick hook entries, `input` counts mouse/key translation
-entries, `boost` counts frames drawn because of the input boost.
+`ticks` counts hourly-tick hook entries, `tick_stamps` counts every tick stamp
+(hourly hook plus the derived worker entry), `input` counts input events
+(`sendEvent:` or the SDL fallback), `swizzle` says whether `sendEvent:` was
+swizzled, and `boost` counts frames drawn because of the input boost.
 
 ## Offline verification
 
@@ -123,7 +127,10 @@ entries, `boost` counts frames drawn because of the input boost.
   real game binary (when installed) and requires a unique match.
 * `test/test_render.c` drives `hoi4_shim_render_decide` with a fake clock
   through all four modes, the boundaries (80 ms tick, 100 ms input, 33.33 ms /
-  66.67 ms caps), precedence, and bad arguments.
+  66.67 ms caps), precedence, the shared input stamp and bad arguments.
+* `test/test_swizzle.m` builds a dummy ObjC class, exchanges `sendEvent:` with
+  a replacement via the objc runtime, checks the replacement runs and still
+  reaches the original exactly once, then restores it.
 * `test/test_hook.c` installs `RENDER_FRAME` on a synthetic stub and verifies
   both paths: the draw path returns the body's sentinel, the skip path returns
   early without entering the body, and the input boost draws again.

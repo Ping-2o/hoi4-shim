@@ -18,8 +18,17 @@
 //                            per-site enabled/vmaddr overrides (created on first run)
 //   HOI4_SHIM_SITES_INI      use this ini path instead
 //   HOI4_SHIM_SITES_STATS=1  log the resolution summary even for a non-game image
+//   HOI4_SHIM_FORCE_RESCAN=1 ignore every hint/override and rescan __TEXT
+//   HOI4_SHIM_NO_HINTS=1     never use a hint; always scan
 //   HOI4_SHIM_ZLIB,
 //   HOI4_SHIM_PATCH_XCHG     layer-wide 0|1; when set they win over 'enabled'
+//
+// sites.ini is versioned by the main executable's LC_UUID:
+//   uuid = D7EC9213-B425-327C-BE2A-2DCF08F369E4
+// When it matches the running image the hints are used (cheap).  On a mismatch
+// (the game updated) every hint/override is ignored, __TEXT is scanned, and the
+// file is atomically rewritten with the new uuid and resolved addresses while
+// the user's 'enabled' flags and manual vmaddr overrides are preserved.
 
 #ifndef HOI4_SHIM_SITES_H
 #define HOI4_SHIM_SITES_H
@@ -153,6 +162,44 @@ typedef struct {
 // on bad arguments.  Unknown keys are ignored; a duplicate section is merged.
 int hoi4_shim_parse_sites_ini(const char *text, site_override *out, int max);
 
+// ---------------------------------------------------------------------------
+// LC_UUID-versioned sites.ini
+// ---------------------------------------------------------------------------
+
+// Compare two uuid strings as 128-bit values: dashes, spaces and case are
+// ignored.  Returns 0 unless both hold exactly 32 hex digits.
+int hoi4_shim_uuid_equal(const char *a, const char *b);
+
+// Extract the top-level `uuid = ...` value from sites.ini text into `out`.
+// Returns 1 when found, 0 when absent, -1 on bad arguments.
+int hoi4_shim_parse_sites_ini_uuid(const char *text, char *out, size_t cap);
+
+// 1 when stored/image disagree (or a knob forces it), i.e. every hint and
+// vmaddr override must be ignored and __TEXT rescanned.
+int hoi4_shim_need_rescan(const char *stored_uuid, const char *image_uuid,
+                          int force, int no_hints);
+
+// Merge a rewritten sites.ini: the new `uuid` replaces any old one, known
+// sections keep every line (comments, 'enabled', unknown keys) and a manual
+// vmaddr override is preserved, while a `vmaddr = ... # auto` line is
+// regenerated from `resolved` (or dropped when the site no longer resolves).
+// Sections missing from the old text are appended when they have an address.
+// Returns 0 on success, -1 on bad arguments or when `out` is too small.
+int hoi4_shim_merge_sites_ini(const char *old_text, const char *uuid,
+                              const site_override *resolved, int resolved_count,
+                              char *out, size_t cap);
+
+// Atomically write the merged file (temp file + rename), keeping the previous
+// content in `<path>.bak`.  Returns 0 on success, negative on failure.
+int hoi4_shim_rewrite_sites_ini(const char *path, const char *uuid,
+                               const site_override *resolved,
+                               int resolved_count);
+
+// Resolution telemetry: uuid matches/mismatches, sites rescanned and whether
+// sites.ini was rewritten this run.  Any pointer may be NULL.
+void hoi4_shim_sites_telemetry(unsigned *uuid_match, unsigned *uuid_mismatch,
+                               unsigned *rescanned, unsigned *ini_rewritten);
+
 // Load config, resolve every site and log the result.  Idempotent; safe to
 // call from any constructor.
 void hoi4_shim_sites_init(void);
@@ -160,6 +207,21 @@ void hoi4_shim_sites_init(void);
 // Is [vmaddr, vmaddr+span) inside a segment of the main image?  Addresses are
 // unslid, as stored in the site table.
 int hoi4_shim_unslid_in_main_image(uintptr_t vmaddr, size_t span);
+
+// Decode `call rel32` (E8 xx xx xx xx) at `call`: target = call + 5 + rel32.
+// Returns 1 on success (stored in *target), 0 when the opcode is not E8.
+int hoi4_shim_decode_call_rel32(const unsigned char *call, uintptr_t *target);
+
+// Scan the main image's executable __TEXT for a masked signature.  Returns the
+// match count capped at 2; on exactly one match *vmaddr (unslid) and *target
+// (slid) are filled.
+size_t hoi4_shim_scan_main_text(const unsigned char *sig,
+                                const unsigned char *mask, size_t sig_len,
+                                uintptr_t *vmaddr, void **target);
+
+// Replace a site's resolution with a verified target (used by the peace
+// rel32 mode after decoding a call instead of scanning for the callee).
+void hoi4_shim_sites_force_resolve(int id, void *target);
 
 // Test-only (exported for test_sites): resolve `hint` in a synthetic flat
 // Mach-O image where a buffer offset equals its vmaddr.  Returns 1 when `hint`

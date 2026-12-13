@@ -189,6 +189,20 @@ static void test_slow_speed(void) {
     CHECK(d.mode == HOI4_RENDER_MODE_FULL);
 }
 
+// The sendEvent: swizzle and the SDL fallback share one stamp; the limiter
+// must treat it exactly like any other input clock.
+static void test_input_source(void) {
+    hoi4_shim_test_input_stamp();
+    uint64_t last = hoi4_shim_test_last_input_ns();
+    CHECK(last != 0);
+
+    hoi4_render_policy p = base_policy();
+    hoi4_render_clock c = clock_at(last, 0, last, 0, 0);
+    hoi4_render_decision d = decide(&p, &c);
+    CHECK(d.draw == 1);
+    CHECK(d.mode == HOI4_RENDER_MODE_BOOST);
+}
+
 static void test_bad_args(void) {
     hoi4_render_policy p = base_policy();
     hoi4_render_clock c = clock_at(0, 0, 0, 0, 0);
@@ -204,6 +218,7 @@ int main(void) {
     test_input_boost();
     test_quiet();
     test_slow_speed();
+    test_input_source();
     test_bad_args();
 
     if (failures) {

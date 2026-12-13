@@ -60,6 +60,17 @@ int hoi4_shim_near_hook_install(int id);
 void *hoi4_shim_near_hook_original(int id);
 int hoi4_shim_near_hook_uninstall(int id);
 
+// Raw near-5 install for a target that is derived from an already-resolved
+// site (e.g. CTaskThread::Run from WORKER_INC) instead of carrying its own
+// table entry and signature scan.  `expect`/`mask`/`expect_len` verify the
+// bytes, `copy_len` whole instructions are relocated into a trampoline.
+// Returns 0 on success or the same negative codes as the hook install above.
+int hoi4_shim_near_hook_install_raw(void *target, const unsigned char *expect,
+                                    const unsigned char *mask,
+                                    size_t expect_len, size_t copy_len,
+                                    void *thunk, void **trampoline);
+int hoi4_shim_near_hook_uninstall_raw(void);
+
 // Rewrite one byte of executable text.
 //
 // The expect_len bytes at target must equal `expect` and target[patch_off] must

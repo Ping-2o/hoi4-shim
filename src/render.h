@@ -9,8 +9,10 @@
 // The throttle only reacts to what the game itself does:
 //   * a hook on the hourly simulation tick stamps g_last_tick_ns.  A tick in
 //     the last 80 ms means time is running.
-//   * hooks on SDL's Cocoa mouse/key translation stamp g_last_input_ns on any
-//     real user input.
+//   * -[NSApplication sendEvent:] is swizzled (objc runtime) and stamps
+//     g_last_input_ns for every mouse move/click/scroll/key event.  If the
+//     class or selector is absent, the SDL Cocoa mouse/key hooks are the
+//     fallback.
 // No speed/pause memory is read.
 //
 // Modes (HOI4_SHIM_PATCH_RENDER=1):
@@ -85,9 +87,21 @@ void hoi4_shim_report_render(FILE *f);
 // Restore the original bytes of every installed render hook.
 void hoi4_shim_render_rollback(void);
 
-// Offline test glue (exported from shim.dylib; used by test_hook).
+// Generic method swizzle used for -[NSApplication sendEvent:] and by the
+// offline ObjC test.  `cls` is a Class, `replacement` an IMP; *original (when
+// non-NULL) receives the IMP that was installed before the exchange.
+// Returns 0 on success, -1 for bad arguments/missing method/selector, -2 when
+// the alias method could not be added, -3 when already swizzled.
+int hoi4_shim_swizzle_exchange(void *cls, const char *sel_name,
+                               void *replacement, void **original);
+// Exchange the method back to the original implementation.
+int hoi4_shim_swizzle_restore(void *cls, const char *sel_name);
+
+// Offline test glue (exported from shim.dylib; used by test_hook/test_render).
 void hoi4_shim_test_render_bind(void);
 void hoi4_shim_test_render_force(int mode);
+void hoi4_shim_test_input_stamp(void);
+uint64_t hoi4_shim_test_last_input_ns(void);
 
 #ifdef __cplusplus
 }
