@@ -1,12 +1,18 @@
 // Peace-conference batching: hold one theatre bundle across a
-// CPeaceConference::vFunc_5 invocation.
+// CPeaceConference::Apply invocation.
 //
 // The game's bundle (0x100a674b0 begin / 0x100a67540 end) increments two
 // counters and runs the rebuild only on the zero transition.  On the outermost
-// vFunc_5 entry the shim issues one begin; on every exit (normal return or
+// Apply entry the shim issues one begin; on every exit (normal return or
 // unwinding) it issues the matching end.  The game's own inner begin/end pairs
 // still run, but they can no longer reach zero, so the rebuild fires once at
 // our end instead of once per treaty/state flip.
+//
+// The game itself already opens one bundle inside the same Apply (begin at the
+// end of sub_10125ef60, end at the end of sub_10125fb20), so the held reference
+// only extends the deferral over the preparation phase that runs before the
+// game's own begin.  The counters show whether that extension suppresses any
+// rebuild and how many Apply rounds one conference performs.
 //
 // A shadow depth of the bundle counters (maintained from the begin/end hooks)
 // tells us whether our end was the zero transition and lets us re-arm if an
@@ -35,13 +41,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-// vFunc_5 ABI: rdi = this, rsi = command object, edx = 16-bit command id.
-// The return type is not observable in the stripped binary; uintptr_t keeps
-// rax intact whether it is void or a scalar.
-typedef uintptr_t (*peace_vfunc5_fn)(void *, void *, unsigned int);
+// Apply ABI: rdi = this (CPeaceConference), esi = a bool (see sub_10124f620).
+typedef void (*peace_apply_fn)(void *, int);
 typedef void (*theatre_fn)(void);
 
-static peace_vfunc5_fn real_vfunc5;
+static peace_apply_fn real_apply;
 static theatre_fn real_theatre_begin;
 static theatre_fn real_theatre_end;
 
@@ -51,7 +55,7 @@ static theatre_fn real_theatre_end;
 static _Atomic unsigned g_depth;
 
 // Main-thread only: the bundle counters are plain globals owned by the game
-// thread, so a vFunc_5 on any other thread must pass straight through.
+// thread, so an Apply on any other thread must pass straight through.
 static int g_on_main_thread = 1;
 static int g_peace_enabled;
 static int g_stats_enabled;
@@ -134,11 +138,13 @@ static void peace_frame_cleanup(peace_frame *f) {
         atomic_fetch_add(&t_flushes, 1);
 }
 
-static uintptr_t peace_vfunc5_thunk(void *self, void *cmd, unsigned int id) {
-    if (!real_vfunc5)
-        return 0;
-    if (!g_on_main_thread)
-        return real_vfunc5(self, cmd, id);
+static void peace_apply_thunk(void *self, int arg) {
+    if (!real_apply)
+        return;
+    if (!g_on_main_thread) {
+        real_apply(self, arg);
+        return;
+    }
 
     int outermost = peace_enter(&t_scope);
     note_batch(t_scope.batch);
@@ -152,7 +158,7 @@ static uintptr_t peace_vfunc5_thunk(void *self, void *cmd, unsigned int id) {
     // The cleanup runs on every normal return and, because this file is built
     // with -fexceptions, on unwinding too.
     peace_frame frame __attribute__((cleanup(peace_frame_cleanup))) = {&t_scope};
-    return real_vfunc5(self, cmd, id);
+    real_apply(self, arg);
 }
 
 // ---------------------------------------------------------------------------
@@ -169,14 +175,14 @@ typedef struct {
 static peace_site g_sites[] = {
     {SITE_THEATRE_BEGIN, NULL, 0},
     {SITE_THEATRE_END, NULL, 0},
-    {SITE_PEACE_VFUNC5, NULL, 0},
+    {SITE_PEACE_APPLY, NULL, 0},
 };
-enum { PEACE_SITE_BEGIN, PEACE_SITE_END, PEACE_SITE_VFUNC5, PEACE_SITE_COUNT };
+enum { PEACE_SITE_BEGIN, PEACE_SITE_END, PEACE_SITE_APPLY, PEACE_SITE_COUNT };
 
 static void clear_reals(void) {
     real_theatre_begin = NULL;
     real_theatre_end = NULL;
-    real_vfunc5 = NULL;
+    real_apply = NULL;
 }
 
 static void rollback(int upto) {
@@ -291,7 +297,7 @@ static void install_peace(void) {
                               (void *)peace_theatre_begin_thunk);
     hoi4_shim_sites_set_thunk(SITE_THEATRE_END,
                               (void *)peace_theatre_end_thunk);
-    hoi4_shim_sites_set_thunk(SITE_PEACE_VFUNC5, (void *)peace_vfunc5_thunk);
+    hoi4_shim_sites_set_thunk(SITE_PEACE_APPLY, (void *)peace_apply_thunk);
 
     for (int i = 0; i < PEACE_SITE_COUNT; i++) {
         void *tramp = NULL;
@@ -308,7 +314,7 @@ static void install_peace(void) {
 
     real_theatre_begin = (theatre_fn)g_sites[PEACE_SITE_BEGIN].trampoline;
     real_theatre_end = (theatre_fn)g_sites[PEACE_SITE_END].trampoline;
-    real_vfunc5 = (peace_vfunc5_fn)g_sites[PEACE_SITE_VFUNC5].trampoline;
+    real_apply = (peace_apply_fn)g_sites[PEACE_SITE_APPLY].trampoline;
     hoi4_log(HOI4_LOG_INFO, "peace: batching hooks installed");
 }
 

@@ -162,13 +162,13 @@ static const unsigned char patch_worker_dec[] = {0xeb,0x0b,0x90,0x90,0x90,0x90};
 // copied verbatim from 1.17; each window extends past the relocated prologue
 // so the signature is unique in __TEXT even without the address hint.
 //
-//   vFunc_5: push rbp; mov rbp,rsp; push r15; push r14; ...   copy_len 6
+//   Apply:   push rbp; mov rbp,rsp; push r15; push r14; ...   copy_len 6
 //   begin:   push rbp; mov rbp,rsp; sub rsp,0x10; ...         copy_len 8
 //   end:     push rbp; mov rbp,rsp; push rbx; sub rsp,0x18    copy_len 5
-static const unsigned char sig_peace_vfunc5[] = {
+static const unsigned char sig_peace_apply[] = {
     0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
-    0x53,0x48,0x81,0xec,0xc8,0x00,0x00,0x00,0x49,0x89,0xf7,0x49,
-    0x89,0xfc,0x81,0xfa,0x07,0x31,0x00,0x00};
+    0x53,0x48,0x83,0xec,0x28,0x80,0xbf,0xcd,0x00,0x00,0x00,0x00,
+    0x0f,0x85,0xa2,0x03,0x00,0x00,0x49,0x89};
 static const unsigned char sig_theatre_begin[] = {
     0x55,0x48,0x89,0xe5,0x48,0x83,0xec,0x10,0x48,0x8d,0x05,0xe2,
     0x15,0xa9,0x02,0x80,0x38,0x00,0x74,0x54,0x80,0x3d,0xe1};
@@ -246,10 +246,10 @@ static site_desc g_table[SITE_COUNT] = {
         patch_worker_inc, sizeof patch_worker_inc},
     // Peace batching: all three hooks are required together (one could not
     // defer without the other two), so they form an all-or-nothing group.
-    [SITE_PEACE_VFUNC5] = {
-        "PEACE_VFUNC5", SITE_LAYER_PEACE, SITE_KIND_NEAR_HOOK,
-        SITE_GROUP_PEACE, 0x101248200, sig_peace_vfunc5, NULL,
-        sizeof sig_peace_vfunc5, 0, 0, 0, 6, 1, NULL, NULL, 0},
+    [SITE_PEACE_APPLY] = {
+        "PEACE_APPLY", SITE_LAYER_PEACE, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_PEACE, 0x10124f620, sig_peace_apply, NULL,
+        sizeof sig_peace_apply, 0, 0, 0, 6, 1, NULL, NULL, 0},
     [SITE_THEATRE_BEGIN] = {
         "THEATRE_BEGIN", SITE_LAYER_PEACE, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_PEACE, 0x100a674b0, sig_theatre_begin, NULL,
@@ -1094,7 +1094,7 @@ static void write_template(const char *path) {
         "# byte patches:\n"
         "#   XCHG_STATE_1 XCHG_STATE_2 WORKER_DEC WORKER_INC\n"
         "# peace batching (near-5 hooks, all three or none):\n"
-        "#   PEACE_VFUNC5 THEATRE_BEGIN THEATRE_END\n"
+        "#   PEACE_APPLY THEATRE_BEGIN THEATRE_END\n"
         "# render throttle (near-5 hooks):\n"
         "#   RENDER_FRAME TICK_HOURLY INPUT_MOUSE INPUT_KEY\n"
         "#\n"

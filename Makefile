@@ -104,7 +104,7 @@ $(OBJ)/alloc.o: src/alloc.c $(MIM_DIR)/include/mimalloc.h src/report.h | $(OBJ)
 $(OBJ)/patch.o: src/patch.c src/patch.h src/hook.h src/sites.h src/log.h src/report.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -c -o $@ $<
 
-# -fexceptions so the cleanup attribute around vFunc_5 runs while a game
+# -fexceptions so the cleanup attribute around Apply runs while a game
 # exception unwinds through the thunk.
 $(OBJ)/peace.o: src/peace.c src/peace.h src/peace_scope.h src/hook.h src/sites.h src/log.h src/report.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -fexceptions -c -o $@ $<

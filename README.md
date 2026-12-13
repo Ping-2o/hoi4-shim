@@ -295,7 +295,7 @@ docs/            developing notes, profiles, per-layer design
 | zlib | 10 | `inflateInit2_`, `inflate`, `deflate`, `crc32`, `adler32`, reset entry points | on |
 | xchg | 2 | `XCHG_STATE_1`, `XCHG_STATE_2` | on |
 | worker | 2 | `WORKER_DEC`, `WORKER_INC` | on |
-| peace | 3 | `PEACE_VFUNC5`, `THEATRE_BEGIN`, `THEATRE_END` | off |
+| peace | 3 | `PEACE_APPLY`, `THEATRE_BEGIN`, `THEATRE_END` | off |
 | render | 4 | `RENDER_FRAME`, `TICK_HOURLY`, `INPUT_MOUSE`, `INPUT_KEY` | off |
 
 The stat cache and CPU clamp are interposed libc calls, not entries in the

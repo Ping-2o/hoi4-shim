@@ -58,7 +58,7 @@ enum site_id {
     SITE_WORKER_DEC,
     SITE_WORKER_INC,
     // Peace batching (near-5 hooks; all three or none).
-    SITE_PEACE_VFUNC5,
+    SITE_PEACE_APPLY,
     SITE_THEATRE_BEGIN,
     SITE_THEATRE_END,
     // Render-throttle layer (near-5 hooks into the per-frame draw path).
