@@ -13,6 +13,17 @@ Render throttle policy.
   counter (`skipped * average frame interval`).  `HOI4_SHIM_RENDER_FPS` is
   retired.
 
+Peace batching retarget.
+
+* The peace scope hook now wraps `CPeaceConference::Apply` (`0x10124f620`)
+  instead of `CPeaceConference::vFunc_5` (`0x101248200`).  A live run with the
+  old target logged `rounds=0`: `vFunc_5` is the persistent-stream member
+  dispatcher (only reachable through the vtable, i.e. save load / net sync),
+  not part of a live conference.  `Apply` is the treaty application called
+  from `sub_10124d5b0` and already holds one theatre bundle across its body
+  (begin at the end of `sub_10125ef60`, end at the end of `sub_10125fb20`).
+  The site is now `PEACE_APPLY`; see `docs/peace-conference.md`.
+
 Update resilience.
 
 * `sites.ini` is versioned by the main executable's `LC_UUID`.  On a mismatch

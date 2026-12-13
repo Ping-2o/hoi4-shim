@@ -2,7 +2,7 @@
 //
 // The game's theatre rebuild is refcounted: begin increments two counters,
 // end decrements them and runs the rebuild only on the zero transition.  The
-// shim holds one extra begin across a CPeaceConference::vFunc_5 call: the
+// shim holds one extra begin across a CPeaceConference::Apply call: the
 // begin runs on the outermost entry, the matching end on every exit (normal
 // return or unwinding), and the game's own inner begin/end pairs still run.
 // Their zero transition cannot happen while our reference is held, so the
@@ -15,9 +15,9 @@
 #define HOI4_SHIM_PEACE_SCOPE_H
 
 typedef struct {
-    unsigned batch;       // vFunc_5 nesting; 0 = outside any scope
+    unsigned batch;       // Apply nesting; 0 = outside any scope
     unsigned entry_depth; // shadow bundle depth before our held begin
-    unsigned rounds;      // outermost vFunc_5 entries
+    unsigned rounds;      // outermost Apply entries
     unsigned inner_ends;  // end calls seen while a scope is active
     unsigned suppressed;  // inner ends that did not reach depth zero
     unsigned rearmed;     // inner ends that consumed our held reference
@@ -38,7 +38,7 @@ static inline void peace_scope_init(peace_scope *s) {
     s->rearmed = 0;
 }
 
-// Enter one vFunc_5 invocation.  Returns 1 for the outermost entry, the only
+// Enter one Apply invocation.  Returns 1 for the outermost entry, the only
 // one that must issue a begin.
 static inline int peace_enter(peace_scope *s) {
     if (s->batch == 0) {
@@ -54,7 +54,7 @@ static inline void peace_hold(peace_scope *s, unsigned depth) {
     s->entry_depth = depth;
 }
 
-// Leave one vFunc_5 invocation.  Returns 1 when the caller must issue the
+// Leave one Apply invocation.  Returns 1 when the caller must issue the
 // matching end (the outermost leave).
 static inline int peace_leave(peace_scope *s) {
     if (s->batch == 0)

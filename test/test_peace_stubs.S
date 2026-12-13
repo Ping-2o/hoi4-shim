@@ -4,9 +4,9 @@
 
 .text
 
-.globl _test_peace_vfunc5_seq
+.globl _test_peace_apply_seq
 .p2align 4
-_test_peace_vfunc5_seq:
+_test_peace_apply_seq:
     .byte 0x55,0x48,0x89,0xe5,0x41,0x57
     retq
 

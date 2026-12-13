@@ -68,16 +68,20 @@ sequence, and equal capture length.
 | Fact | Value | Confidence |
 |---|---|---|
 | render/UI + Cocoa UI | 33.2% | **claimed** by the user; consistent with the baseline rows above (28.4% + 4.8%) but not re-measured |
-| `CPeaceConference::vFunc_5` | serial dispatcher, 350 basic blocks (BB) | from the prior analysis in [peace-conference.md](peace-conference.md); **classified** structure, address verified by the doctor |
+| `CPeaceConference::Apply` | `0x10124f620`, called from `sub_10124d5b0` | **verified** in Binary Ninja from the 1.17 image |
+| `CPeaceConference::vFunc_5` | `0x101248200`, persistent-stream dispatcher | **verified** in Binary Ninja: no direct callers, only vtable dispatch; not on the live conference path |
 | theatre bundle begin | `0x100a674b0` | **measured** (resolves by signature hint) |
 | theatre bundle end | `0x100a67540` | **measured** (resolves by signature hint) |
-| theatre rebuild | `0x100a65a50` | from the prior analysis; not re-verified in this profile |
+| theatre rebuild | `0x100a65a50` | called by the bundle end on the zero transition (BN) |
 
 The peace layer does not claim a CPU percentage.  Its target is the frequency
 of the theatre rebuild, not a share of samples: the rebuild is refcounted and
-runs on the zero transition, so batching one hold across a peace round turns
-many rebuilds into one.  Whether that is a win, neutral, or a regression is
-exactly what the in-game replay test (still pending) must decide.
+runs on the zero transition.  The game already holds one bundle across the
+whole `Apply` (begin at the end of `sub_10125ef60`, end at the end of
+`sub_10125fb20`), so batching one extra hold across `Apply` only extends the
+deferral over the preparation phase before the game's own begin.  Whether that
+is a win, neutral, or a regression is exactly what the in-game replay test
+(still pending) must decide; see [peace-conference.md](peace-conference.md).
 
 ## Reproduce
 

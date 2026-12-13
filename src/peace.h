@@ -1,9 +1,8 @@
 // Peace-conference batching layer (see docs/peace-conference.md).
 //
-// Wraps CPeaceConference::vFunc_5 and the theatre rebuild bundle begin/end so
-// the refcounted rebuild runs once per peace round instead of once per
-// treaty/state flip.  Off by default until the replay test proves the deferral
-// safe.
+// Wraps CPeaceConference::Apply (0x10124f620) and the theatre rebuild bundle
+// begin/end so the refcounted rebuild is deferred across the application.
+// Off by default until the replay test proves the deferral safe.
 
 #ifndef HOI4_SHIM_PEACE_H
 #define HOI4_SHIM_PEACE_H

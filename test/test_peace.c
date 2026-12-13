@@ -21,7 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern char test_peace_vfunc5_seq[];
+extern char test_peace_apply_seq[];
 extern char test_peace_begin_seq[];
 extern char test_peace_end_seq[];
 
@@ -97,7 +97,7 @@ static void test_scope_exception(void) {
     peace_scope s;
     peace_scope_init(&s);
 
-    // Unwinding out of vFunc_5: no inner ends, but the cleanup still leaves
+    // Unwinding out of Apply: no inner ends, but the cleanup still leaves
     // and must issue the matching end.
     CHECK(peace_enter(&s) == 1);
     peace_hold(&s, 1);
@@ -140,13 +140,13 @@ static void check_patch(char *stub, const unsigned char *window, size_t copy_len
 }
 
 static void test_patch_bytes(void) {
-    static const unsigned char vfunc5[6] =
+    static const unsigned char apply[6] =
         {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     static const unsigned char begin[8] =
         {0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10};
     static const unsigned char end[5] = {0x55, 0x48, 0x89, 0xe5, 0x53};
 
-    check_patch(test_peace_vfunc5_seq, vfunc5, sizeof vfunc5);
+    check_patch(test_peace_apply_seq, apply, sizeof apply);
     check_patch(test_peace_begin_seq, begin, sizeof begin);
     check_patch(test_peace_end_seq, end, sizeof end);
 }
@@ -164,10 +164,10 @@ typedef struct {
     size_t insn[3]; // whole-instruction lengths covering copy_len
 } window_desc;
 
-static const unsigned char win_vfunc5[] = {
+static const unsigned char win_apply[] = {
     0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,
-    0x81,0xec,0xc8,0x00,0x00,0x00,0x49,0x89,0xf7,0x49,0x89,0xfc,0x81,0xfa,
-    0x07,0x31,0x00,0x00};
+    0x83,0xec,0x28,0x80,0xbf,0xcd,0x00,0x00,0x00,0x00,0x0f,0x85,0xa2,0x03,
+    0x00,0x00,0x49,0x89};
 static const unsigned char win_begin[] = {
     0x55,0x48,0x89,0xe5,0x48,0x83,0xec,0x10,0x48,0x8d,0x05,0xe2,0x15,0xa9,
     0x02,0x80,0x38,0x00,0x74,0x54,0x80,0x3d,0xe1};
@@ -176,7 +176,7 @@ static const unsigned char win_end[] = {
     0x02};
 
 static const window_desc g_windows[] = {
-    {"PEACE_VFUNC5", 0x1248200, win_vfunc5, sizeof win_vfunc5, 6, {1, 3, 2}},
+    {"PEACE_APPLY", 0x124f620, win_apply, sizeof win_apply, 6, {1, 3, 2}},
     {"THEATRE_BEGIN", 0xa674b0, win_begin, sizeof win_begin, 8, {1, 3, 4}},
     {"THEATRE_END", 0xa67540, win_end, sizeof win_end, 5, {1, 3, 1}},
 };
