@@ -1,4 +1,4 @@
-// hoi4-shim QoS layer: hybrid P/E-core pinning.
+// hoi4-shim QoS layer: hybrid P/E-core pinning with a live slot pool.
 //
 // Design
 // ------
@@ -6,14 +6,25 @@
 // interposed and every created thread is classified:
 //
 //   * TBB worker (the caller's return address lives in an image whose path
-//     contains "libtbb"): the first (p_budget - 1) workers get
-//     QOS_CLASS_USER_INITIATED, the rest get QOS_CLASS_UTILITY.  With the main
-//     thread that makes exactly p_budget compute threads biased to the P
-//     cluster; a 5th TBB worker on a 4-P-core machine would thrash it, so it
-//     is demoted instead.
+//     contains "libtbb"): the thread takes one of the (p_budget - 1) P slots
+//     available beside the main thread and runs at QOS_CLASS_USER_INITIATED.
+//     If no slot is free it runs at QOS_CLASS_UTILITY instead.
 //   * everything else (FMOD audio, network, Steam overlay, background I/O,
 //     engine background tasks): QOS_CLASS_UTILITY, which macOS prefers to
 //     schedule on the E cluster.
+//
+// Slot lifetime
+// -------------
+// TBB creates and retires workers across phases (startup, menu, save load).
+// A monotonic "how many workers have I promoted" counter therefore spends the
+// whole budget on the first wave and demotes every later worker.  Instead,
+// free_slots starts at p_budget - 1 and a worker takes a slot with CAS.  The
+// slot is owned by the live thread: a pthread_key_t destructor returns it
+// (free_slots++, live_promoted--) when the thread exits, so a later worker can
+// take it.  _Thread_local tls_has_slot makes a repeated acquire on an
+// already-promoted thread zero-atomic.  A worker that finds no free slot is
+// capped for its whole life: it already ran at UTILITY, so it never retries
+// promotion later.
 //
 // p_budget is hw.perflevel0.physicalcpu (P cores), overridable with
 // HOI4_SHIM_P_CORES for testing.  HOI4_SHIM_QOS=0 disables the layer; the
@@ -95,10 +106,23 @@ static int g_ready = 0;   // constructor finished; the budget is final
 static int g_p_budget = 1; // P cores, immutable once g_ready is set
 static int g_main_qos = -1;
 
-static _Atomic int t_tbb_index;
-static _Atomic unsigned long long t_workers_promoted;
-static _Atomic unsigned long long t_workers_capped;
+// Live P-slot pool.  free_slots + live_promoted stay equal to p_budget - 1
+// between an acquire and the matching release.
+static _Atomic int t_free_slots;
+static _Atomic unsigned long long t_live_promoted;
+static _Atomic unsigned long long t_peak_promoted;
+static _Atomic unsigned long long t_promotions_total;
+static _Atomic unsigned long long t_capped_total;
+static _Atomic unsigned long long t_tbb_workers;
 static _Atomic unsigned long long t_background_demoted;
+
+// Per-thread fast paths.  tls_has_slot is set only after a CAS win and cleared
+// by the destructor; tls_capped makes the UTILITY demotion one-shot.
+static _Thread_local int tls_has_slot;
+static _Thread_local int tls_capped;
+
+static pthread_key_t g_slot_key;
+static int g_slot_key_ready;
 
 static int to_native_class(hoi4_qos_class c) {
     switch (c) {
@@ -112,21 +136,18 @@ static int to_native_class(hoi4_qos_class c) {
     }
 }
 
-hoi4_qos_decision hoi4_shim_qos_decide(hoi4_qos_source source, int p_budget,
-                                      int tbb_index) {
+hoi4_qos_decision hoi4_shim_qos_decide(hoi4_qos_source source, int has_slot) {
     hoi4_qos_decision d;
     d.qos_class = HOI4_QOS_CLASS_UTILITY;
     d.promoted = 0;
     d.capped = 0;
-    if (p_budget < 1)
-        p_budget = 1;
 
     switch (source) {
     case HOI4_QOS_SOURCE_MAIN:
         d.qos_class = HOI4_QOS_CLASS_USER_INTERACTIVE;
         break;
     case HOI4_QOS_SOURCE_TBB:
-        if (tbb_index >= 0 && tbb_index < p_budget - 1) {
+        if (has_slot) {
             d.qos_class = HOI4_QOS_CLASS_USER_INITIATED;
             d.promoted = 1;
         } else {
@@ -158,6 +179,117 @@ static hoi4_qos_source classify_address(void *ra) {
 }
 
 // ---------------------------------------------------------------------------
+// slot pool
+// ---------------------------------------------------------------------------
+
+static void note_peak(unsigned long long live) {
+    unsigned long long peak =
+        atomic_load_explicit(&t_peak_promoted, memory_order_relaxed);
+    while (live > peak &&
+           !atomic_compare_exchange_weak_explicit(&t_peak_promoted, &peak, live,
+                                                 memory_order_relaxed,
+                                                 memory_order_relaxed)) {
+    }
+}
+
+// Take a P slot for the calling thread.  Returns 1 when the thread holds one
+// (either just won or already had it), 0 when the budget is exhausted.
+static int acquire_slot(void) {
+    if (tls_has_slot) // already promoted: no atomic needed
+        return 1;
+
+    int cur = atomic_load_explicit(&t_free_slots, memory_order_relaxed);
+    for (;;) {
+        if (cur <= 0)
+            return 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &t_free_slots, &cur, cur - 1, memory_order_acq_rel,
+                memory_order_relaxed))
+            break;
+    }
+
+    tls_has_slot = 1;
+    unsigned long long live =
+        atomic_fetch_add_explicit(&t_live_promoted, 1, memory_order_relaxed) + 1;
+    note_peak(live);
+    atomic_fetch_add_explicit(&t_promotions_total, 1, memory_order_relaxed);
+    return 1;
+}
+
+static void release_slot(void) {
+    if (!tls_has_slot)
+        return;
+    tls_has_slot = 0;
+    atomic_fetch_sub_explicit(&t_live_promoted, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&t_free_slots, 1, memory_order_release);
+}
+
+// pthread key destructor: runs on the promoted thread as it exits.  It keys
+// off the non-NULL value instead of tls_has_slot because thread-local storage
+// may already be torn down when TSD destructors run.
+static void slot_destructor(void *value) {
+    if (!value)
+        return;
+    tls_has_slot = 0;
+    atomic_fetch_sub_explicit(&t_live_promoted, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&t_free_slots, 1, memory_order_release);
+}
+
+// ---------------------------------------------------------------------------
+// worker entry trampoline
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    void *(*start)(void *);
+    void *arg;
+    hoi4_qos_source source;
+} qos_thread_ctx;
+
+// Runs on the new thread.  Slot acquisition must happen here (not in the
+// creator) because the pthread key value is per-thread and only the thread
+// itself can register its exit destructor.
+static void *qos_thread_entry(void *p) {
+    qos_thread_ctx *ctx = p;
+    hoi4_qos_source source = ctx->source;
+    void *(*start)(void *) = ctx->start;
+    void *arg = ctx->arg;
+    free(ctx);
+
+    int has_slot = 0;
+    if (source == HOI4_QOS_SOURCE_TBB)
+        has_slot = acquire_slot();
+
+    hoi4_qos_decision d = hoi4_shim_qos_decide(source, has_slot);
+
+    if (source == HOI4_QOS_SOURCE_TBB && d.promoted) {
+        // Register the exit hook before the thread can do any work.  If the
+        // key is unavailable, release immediately and demote rather than leak.
+        if (!g_slot_key_ready ||
+            pthread_setspecific(g_slot_key, (void *)1) != 0) {
+            release_slot();
+            d = hoi4_shim_qos_decide(source, 0);
+        }
+    }
+
+    int qos_rc = pthread_set_qos_class_self_np(
+        (qos_class_t)to_native_class(d.qos_class), 0);
+    if (qos_rc != 0)
+        hoi4_log(HOI4_LOG_DEBUG, "qos: self class set failed (%d)", qos_rc);
+
+    if (source == HOI4_QOS_SOURCE_TBB && d.capped) {
+        if (!tls_capped) {
+            tls_capped = 1;
+            atomic_fetch_add_explicit(&t_capped_total, 1, memory_order_relaxed);
+        }
+    } else if (source == HOI4_QOS_SOURCE_BACKGROUND) {
+        atomic_fetch_add_explicit(&t_background_demoted, 1,
+                                  memory_order_relaxed);
+    }
+
+    return start(arg);
+}
+
+// ---------------------------------------------------------------------------
 // interposed pthread_create
 // ---------------------------------------------------------------------------
 
@@ -175,14 +307,23 @@ static int qos_pthread_create(pthread_t *tid, const pthread_attr_t *attr,
         return orig_pthread_create(tid, attr, start, arg);
 
     hoi4_qos_source source = classify_address(__builtin_return_address(0));
-    int tbb_index = -1;
-    if (source == HOI4_QOS_SOURCE_TBB)
-        tbb_index = atomic_fetch_add(&t_tbb_index, 1);
 
-    hoi4_qos_decision d = hoi4_shim_qos_decide(source, g_p_budget, tbb_index);
+    if (source == HOI4_QOS_SOURCE_TBB) {
+        qos_thread_ctx *ctx = malloc(sizeof *ctx);
+        if (!ctx)
+            return orig_pthread_create(tid, attr, start, arg);
+        ctx->start = start;
+        ctx->arg = arg;
+        ctx->source = source;
+        int rc = orig_pthread_create(tid, attr, qos_thread_entry, ctx);
+        if (rc == 0)
+            atomic_fetch_add_explicit(&t_tbb_workers, 1, memory_order_relaxed);
+        else
+            free(ctx);
+        return rc;
+    }
 
-    // Work on a local copy: the caller owns `attr`.  A NULL attr becomes a
-    // default one, destroyed again below.
+    // Background threads keep the caller's attr but are demoted to UTILITY.
     pthread_attr_t local;
     const pthread_attr_t *use = &local;
     if (attr) {
@@ -191,8 +332,8 @@ static int qos_pthread_create(pthread_t *tid, const pthread_attr_t *attr,
         return orig_pthread_create(tid, attr, start, arg);
     }
 
-    int qos_rc = pthread_attr_set_qos_class_np(&local,
-                                               (qos_class_t)to_native_class(d.qos_class), 0);
+    int qos_rc =
+        pthread_attr_set_qos_class_np(&local, QOS_CLASS_UTILITY, 0);
     int rc = orig_pthread_create(tid, use, start, arg);
     pthread_attr_destroy(&local);
 
@@ -202,14 +343,9 @@ static int qos_pthread_create(pthread_t *tid, const pthread_attr_t *attr,
                  qos_rc);
         return rc;
     }
-    if (rc == 0) {
-        if (d.promoted)
-            atomic_fetch_add(&t_workers_promoted, 1);
-        if (d.capped)
-            atomic_fetch_add(&t_workers_capped, 1);
-        if (source == HOI4_QOS_SOURCE_BACKGROUND)
-            atomic_fetch_add(&t_background_demoted, 1);
-    }
+    if (rc == 0)
+        atomic_fetch_add_explicit(&t_background_demoted, 1,
+                                  memory_order_relaxed);
     return rc;
 }
 
@@ -249,6 +385,14 @@ __attribute__((constructor)) static void qos_init(void) {
             budget = v;
     }
     g_p_budget = budget;
+    atomic_store(&t_free_slots, budget > 1 ? budget - 1 : 0);
+
+    if (pthread_key_create(&g_slot_key, slot_destructor) == 0) {
+        g_slot_key_ready = 1;
+    } else {
+        hoi4_log(HOI4_LOG_WARN,
+                 "qos: slot key unavailable, TBB workers will be capped");
+    }
 
     int rc = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     if (rc == 0) {
@@ -259,7 +403,8 @@ __attribute__((constructor)) static void qos_init(void) {
                  rc);
     }
     g_ready = 1;
-    hoi4_log(HOI4_LOG_INFO, "qos: budget=%d main=%s", g_p_budget,
+    hoi4_log(HOI4_LOG_INFO, "qos: budget=%d slots=%d main=%s", g_p_budget,
+             budget > 1 ? budget - 1 : 0,
              g_main_qos == QOS_CLASS_USER_INTERACTIVE ? "user_interactive"
                                                      : "unavailable");
 }
@@ -285,32 +430,28 @@ static const char *main_qos_name(int qos) {
 
 void hoi4_shim_report_qos(FILE *f) {
     fprintf(f,
-            "qos:     p_budget=%d main_qos=%s workers_promoted=%llu "
-            "workers_capped=%llu background_demoted=%llu tbb_workers=%llu\n",
+            "qos:     p_budget=%d main_qos=%s live_promoted=%llu "
+            "peak_promoted=%llu promotions_total=%llu capped_total=%llu "
+            "tbb_workers_created=%llu background_demoted=%llu\n",
             g_p_budget, g_enabled ? main_qos_name(g_main_qos) : "disabled",
-            atomic_load(&t_workers_promoted), atomic_load(&t_workers_capped),
-            atomic_load(&t_background_demoted), (unsigned long long)atomic_load(&t_tbb_index));
+            atomic_load(&t_live_promoted), atomic_load(&t_peak_promoted),
+            atomic_load(&t_promotions_total), atomic_load(&t_capped_total),
+            atomic_load(&t_tbb_workers), atomic_load(&t_background_demoted));
 }
 
 // ---------------------------------------------------------------------------
 // offline test glue
 // ---------------------------------------------------------------------------
 
-void hoi4_shim_test_qos_counters(int *p_budget, int *main_qos,
-                                 unsigned long long *workers_promoted,
-                                 unsigned long long *workers_capped,
-                                 unsigned long long *background_demoted,
-                                 unsigned long long *tbb_workers) {
-    if (p_budget)
-        *p_budget = g_p_budget;
-    if (main_qos)
-        *main_qos = g_main_qos;
-    if (workers_promoted)
-        *workers_promoted = atomic_load(&t_workers_promoted);
-    if (workers_capped)
-        *workers_capped = atomic_load(&t_workers_capped);
-    if (background_demoted)
-        *background_demoted = atomic_load(&t_background_demoted);
-    if (tbb_workers)
-        *tbb_workers = (unsigned long long)atomic_load(&t_tbb_index);
+void hoi4_shim_test_qos_counters(hoi4_qos_counters *out) {
+    if (!out)
+        return;
+    out->p_budget = g_p_budget;
+    out->main_qos = g_main_qos;
+    out->live_promoted = atomic_load(&t_live_promoted);
+    out->peak_promoted = atomic_load(&t_peak_promoted);
+    out->promotions_total = atomic_load(&t_promotions_total);
+    out->capped_total = atomic_load(&t_capped_total);
+    out->tbb_workers_created = atomic_load(&t_tbb_workers);
+    out->background_demoted = atomic_load(&t_background_demoted);
 }

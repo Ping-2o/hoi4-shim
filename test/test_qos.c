@@ -1,11 +1,15 @@
 // Offline test for the QoS layer.
 //
 // Two halves:
-//   * the pure classification/budget state machine, driven with injected
-//     sources (main/tbb/background) and P budgets 1, 2, 4, 8;
+//   * the pure classification state machine;
 //   * real pthreads created through the injected shim interposer, whose QoS
 //     class is read back with pthread_get_qos_class_np.  A fake libtbb-named
 //     dylib makes the TBB classification path observable without real TBB.
+//
+// The live half exercises the slot pool: TBB churn (a wave of workers exits
+// and a later wave must still be promoted), concurrent oversubscription (only
+// p_budget - 1 live workers are promoted, the rest are capped) and the
+// HOI4_SHIM_QOS=0 pass-through.
 //
 // The shim exports hoi4_shim_qos_decide and hoi4_shim_test_qos_counters, so
 // this binary has no link-time dependency on shim.dylib.
@@ -15,18 +19,15 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 // Resolved from shim.dylib at run time.
-hoi4_qos_decision hoi4_shim_qos_decide(hoi4_qos_source source, int p_budget,
-                                      int tbb_index);
-void hoi4_shim_test_qos_counters(int *p_budget, int *main_qos,
-                                 unsigned long long *workers_promoted,
-                                 unsigned long long *workers_capped,
-                                 unsigned long long *background_demoted,
-                                 unsigned long long *tbb_workers);
+hoi4_qos_decision hoi4_shim_qos_decide(hoi4_qos_source source, int has_slot);
+void hoi4_shim_test_qos_counters(hoi4_qos_counters *out);
 
 static int failures;
 #define CHECK(cond)                                                            \
@@ -42,38 +43,22 @@ static int failures;
 // ---------------------------------------------------------------------------
 
 static void test_state_machine(void) {
-    static const int budgets[] = {1, 2, 4, 8};
-    for (size_t b = 0; b < sizeof budgets / sizeof budgets[0]; b++) {
-        int budget = budgets[b];
-        int promoted = 0, capped = 0;
+    hoi4_qos_decision m = hoi4_shim_qos_decide(HOI4_QOS_SOURCE_MAIN, 0);
+    CHECK(m.qos_class == HOI4_QOS_CLASS_USER_INTERACTIVE);
+    CHECK(!m.promoted && !m.capped);
 
-        hoi4_qos_decision m =
-            hoi4_shim_qos_decide(HOI4_QOS_SOURCE_MAIN, budget, -1);
-        CHECK(m.qos_class == HOI4_QOS_CLASS_USER_INTERACTIVE);
-        CHECK(!m.promoted && !m.capped);
+    hoi4_qos_decision p = hoi4_shim_qos_decide(HOI4_QOS_SOURCE_TBB, 1);
+    CHECK(p.qos_class == HOI4_QOS_CLASS_USER_INITIATED);
+    CHECK(p.promoted && !p.capped);
 
-        // budget - 1 workers fit; every later worker is capped.
-        for (int i = 0; i < budget + 3; i++) {
-            hoi4_qos_decision d =
-                hoi4_shim_qos_decide(HOI4_QOS_SOURCE_TBB, budget, i);
-            if (i < budget - 1) {
-                CHECK(d.qos_class == HOI4_QOS_CLASS_USER_INITIATED);
-                CHECK(d.promoted && !d.capped);
-                promoted++;
-            } else {
-                CHECK(d.qos_class == HOI4_QOS_CLASS_UTILITY);
-                CHECK(!d.promoted && d.capped);
-                capped++;
-            }
-        }
-        CHECK(1 + promoted == budget);
-        CHECK(capped == 4); // (budget + 3) - (budget - 1)
+    hoi4_qos_decision c = hoi4_shim_qos_decide(HOI4_QOS_SOURCE_TBB, 0);
+    CHECK(c.qos_class == HOI4_QOS_CLASS_UTILITY);
+    CHECK(!c.promoted && c.capped);
 
-        hoi4_qos_decision bg =
-            hoi4_shim_qos_decide(HOI4_QOS_SOURCE_BACKGROUND, budget, 0);
-        CHECK(bg.qos_class == HOI4_QOS_CLASS_UTILITY);
-        CHECK(!bg.promoted && !bg.capped);
-    }
+    hoi4_qos_decision bg =
+        hoi4_shim_qos_decide(HOI4_QOS_SOURCE_BACKGROUND, 0);
+    CHECK(bg.qos_class == HOI4_QOS_CLASS_UTILITY);
+    CHECK(!bg.promoted && !bg.capped);
 }
 
 // ---------------------------------------------------------------------------
@@ -83,6 +68,8 @@ static void test_state_machine(void) {
 typedef struct {
     int qos;
     int rc;
+    _Atomic int *started; // optional: incremented after the QoS read
+    _Atomic int *release; // optional: spin here until set
 } thread_result;
 
 static void *record_qos(void *p) {
@@ -91,11 +78,23 @@ static void *record_qos(void *p) {
     int rel = 0;
     r->rc = pthread_get_qos_class_np(pthread_self(), &qc, &rel);
     r->qos = (int)qc;
+    if (r->started)
+        atomic_fetch_add(r->started, 1);
+    if (r->release)
+        while (!atomic_load(r->release))
+            sched_yield();
     return NULL;
 }
 
+static hoi4_qos_counters snapshot(void) {
+    hoi4_qos_counters c;
+    memset(&c, 0, sizeof c);
+    hoi4_shim_test_qos_counters(&c);
+    return c;
+}
+
 static thread_result spawn_plain(void) {
-    thread_result r = {-1, -1};
+    thread_result r = {-1, -1, NULL, NULL};
     pthread_t t;
     if (pthread_create(&t, NULL, record_qos, &r) == 0)
         pthread_join(t, NULL);
@@ -104,19 +103,105 @@ static thread_result spawn_plain(void) {
 
 typedef int (*spawn_fn)(pthread_t *, void *(*)(void *), void *);
 
-static thread_result spawn_tbb(spawn_fn spawn) {
-    thread_result r = {-1, -1};
-    pthread_t t;
-    if (spawn(&t, record_qos, &r) == 0)
-        pthread_join(t, NULL);
-    return r;
+static int spawn_tbb(spawn_fn spawn, pthread_t *t, thread_result *r) {
+    r->qos = -1;
+    r->rc = -1;
+    return spawn(t, record_qos, r);
+}
+
+// Wave 1: three TBB workers are promoted, then exit.  Wave 2: three more must
+// be promoted too - the slots are live, not a one-shot startup budget.
+static void test_churn(spawn_fn spawn, int budget) {
+    enum { wave = 3 };
+    if (budget - 1 < wave) {
+        fprintf(stderr, "churn: skipped (budget %d < %d)\n", budget, wave + 1);
+        return;
+    }
+
+    hoi4_qos_counters before = snapshot();
+    for (int w = 0; w < 2; w++) {
+        pthread_t t[wave];
+        thread_result r[wave] = {{0}};
+        for (int i = 0; i < wave; i++)
+            CHECK(spawn_tbb(spawn, &t[i], &r[i]) == 0);
+        for (int i = 0; i < wave; i++) {
+            pthread_join(t[i], NULL);
+            CHECK(r[i].rc == 0);
+            CHECK(r[i].qos == QOS_CLASS_USER_INITIATED);
+        }
+        hoi4_qos_counters mid = snapshot();
+        CHECK(mid.live_promoted == 0);
+    }
+
+    hoi4_qos_counters after = snapshot();
+    CHECK(after.promotions_total - before.promotions_total == 2 * wave);
+    CHECK(after.capped_total == before.capped_total);
+    CHECK(after.live_promoted == 0);
+    CHECK(after.peak_promoted <= (unsigned long long)(budget - 1));
+    fprintf(stderr,
+            "churn: promotions=%llu capped=%llu live=%llu peak=%llu\n",
+            after.promotions_total - before.promotions_total,
+            after.capped_total - before.capped_total, after.live_promoted,
+            after.peak_promoted);
+}
+
+// Hold every worker alive at the same time: exactly p_budget - 1 get a slot,
+// the extra two are capped to UTILITY.
+static void test_oversubscription(spawn_fn spawn, int budget) {
+    int promoted_target = budget > 1 ? budget - 1 : 0;
+    int n = promoted_target + 2;
+
+    pthread_t *t = calloc((size_t)n, sizeof *t);
+    thread_result *r = calloc((size_t)n, sizeof *r);
+    if (!t || !r) {
+        free(t);
+        free(r);
+        CHECK(!"calloc");
+        return;
+    }
+
+    _Atomic int started = 0;
+    _Atomic int release = 0;
+    int created = 0;
+    for (int i = 0; i < n; i++) {
+        r[i].started = &started;
+        r[i].release = &release;
+        if (spawn_tbb(spawn, &t[i], &r[i]) != 0)
+            break;
+        created++;
+    }
+
+    // Every created worker holds its slot before we let any of them exit.
+    while (atomic_load(&started) < created)
+        sched_yield();
+    atomic_store(&release, 1);
+
+    int promoted = 0, capped = 0;
+    for (int i = 0; i < created; i++) {
+        pthread_join(t[i], NULL);
+        CHECK(r[i].rc == 0);
+        if (r[i].qos == QOS_CLASS_USER_INITIATED)
+            promoted++;
+        else if (r[i].qos == QOS_CLASS_UTILITY)
+            capped++;
+    }
+
+    CHECK(created == n);
+    CHECK(promoted == promoted_target);
+    CHECK(capped == 2);
+
+    hoi4_qos_counters after = snapshot();
+    CHECK(after.live_promoted == 0);
+    CHECK(after.peak_promoted <= (unsigned long long)(budget - 1));
+    fprintf(stderr, "oversub: created=%d promoted=%d capped=%d\n", created,
+            promoted, capped);
+
+    free(t);
+    free(r);
 }
 
 static void test_live(const char *tbb_path, int expected_budget) {
-    int budget = -1, main_qos = 0;
-    unsigned long long promoted = 0, capped = 0, bg = 0, tbb_workers = 0;
-    hoi4_shim_test_qos_counters(&budget, &main_qos, &promoted, &capped, &bg,
-                                &tbb_workers);
+    hoi4_qos_counters c = snapshot();
 
     const char *e = getenv("HOI4_SHIM_QOS");
     int disabled = e && atoi(e) == 0;
@@ -127,32 +212,36 @@ static void test_live(const char *tbb_path, int expected_budget) {
 
     fprintf(stderr,
             "live: disabled=%d budget=%d main_qos=0x%x (read 0x%x rc=%d) "
-            "promoted=%llu capped=%llu bg=%llu tbb=%llu\n",
-            disabled, budget, main_qos, (unsigned)main_class, main_rc, promoted,
-            capped, bg, tbb_workers);
+            "live=%llu peak=%llu promotions=%llu capped=%llu tbb=%llu bg=%llu\n",
+            disabled, c.p_budget, c.main_qos, (unsigned)main_class, main_rc,
+            c.live_promoted, c.peak_promoted, c.promotions_total, c.capped_total,
+            c.tbb_workers_created, c.background_demoted);
 
     if (expected_budget > 0)
-        CHECK(budget == expected_budget);
+        CHECK(c.p_budget == expected_budget);
 
     if (disabled) {
-        CHECK(main_qos == -1);
-        CHECK(promoted == 0 && capped == 0 && bg == 0 && tbb_workers == 0);
+        CHECK(c.main_qos == -1);
+        CHECK(c.live_promoted == 0 && c.peak_promoted == 0 &&
+              c.promotions_total == 0 && c.capped_total == 0 &&
+              c.tbb_workers_created == 0 && c.background_demoted == 0);
         // Threads are passed through untouched: no QoS promotion happens.
         thread_result plain = spawn_plain();
         CHECK(plain.qos != QOS_CLASS_USER_INTERACTIVE);
         return;
     }
 
-    CHECK(main_qos == QOS_CLASS_USER_INTERACTIVE);
+    CHECK(c.main_qos == QOS_CLASS_USER_INTERACTIVE);
     if (main_rc == 0)
         CHECK((int)main_class == QOS_CLASS_USER_INTERACTIVE);
 
     // A thread created from this non-TBB image is background -> UTILITY.
+    hoi4_qos_counters before_bg = snapshot();
     thread_result plain = spawn_plain();
     CHECK(plain.rc == 0);
     CHECK(plain.qos == QOS_CLASS_UTILITY);
+    CHECK(snapshot().background_demoted > before_bg.background_demoted);
 
-    // TBB-named caller: budget - 1 promoted, the next two capped.
     void *h = dlopen(tbb_path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         fprintf(stderr, "FAIL dlopen(%s): %s\n", tbb_path, dlerror());
@@ -167,29 +256,20 @@ static void test_live(const char *tbb_path, int expected_budget) {
         return;
     }
 
-    int n = (budget - 1) + 2;
-    for (int i = 0; i < n; i++) {
-        thread_result r = spawn_tbb(spawn);
-        CHECK(r.rc == 0);
-        if (i < budget - 1)
-            CHECK(r.qos == QOS_CLASS_USER_INITIATED);
-        else
-            CHECK(r.qos == QOS_CLASS_UTILITY);
-    }
+    test_churn(spawn, c.p_budget);
+    test_oversubscription(spawn, c.p_budget);
     dlclose(h);
 
-    hoi4_shim_test_qos_counters(&budget, &main_qos, &promoted, &capped, &bg,
-                                &tbb_workers);
-    CHECK(tbb_workers == (unsigned long long)n);
-    CHECK(promoted == (unsigned long long)(budget - 1));
-    CHECK(capped == 2u);
-    CHECK(bg >= 1u);
-    CHECK(1 + promoted == (unsigned long long)budget);
-
+    hoi4_qos_counters after = snapshot();
+    CHECK(after.live_promoted == 0);
+    CHECK(after.peak_promoted <=
+          (unsigned long long)(c.p_budget > 1 ? c.p_budget - 1 : 0));
     fprintf(stderr,
-            "live: after tbb budget=%d promoted=%llu capped=%llu bg=%llu "
-            "tbb=%llu (1+promoted=%llu)\n",
-            budget, promoted, capped, bg, tbb_workers, 1 + promoted);
+            "live: after tbb budget=%d live=%llu peak=%llu promotions=%llu "
+            "capped=%llu tbb=%llu bg=%llu\n",
+            after.p_budget, after.live_promoted, after.peak_promoted,
+            after.promotions_total, after.capped_total,
+            after.tbb_workers_created, after.background_demoted);
 }
 
 int main(int argc, char **argv) {
