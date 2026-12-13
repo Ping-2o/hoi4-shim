@@ -14,7 +14,9 @@
 // Rules:
 //   - never cache fstat (fd based, cheap, fd reuse)
 //   - never cache paths under ~/Documents/Paradox Interactive/Hearts of Iron IV
-//   - only cache successful lookups
+//   - cache successful lookups and ENOENT/ENOTDIR failures, nothing else
+//   - entries live for the whole process; a file created after a negative
+//     lookup stays invisible through the cache until the process exits
 
 #define _DARWIN_C_SOURCE
 
@@ -138,6 +140,8 @@ static const char *g_pdx_user_dir = "/Paradox Interactive/Hearts of Iron IV/";
 static _Atomic uint64_t t_stat_calls;
 static _Atomic uint64_t t_stat_hits;
 static _Atomic uint64_t t_stat_misses;
+static _Atomic uint64_t t_stat_neg_hits;
+static _Atomic uint64_t t_stat_neg_stores;
 static _Atomic uint64_t t_stat_skipped;
 static _Atomic uint64_t t_access_calls;
 static _Atomic uint64_t t_access_hits;
@@ -196,20 +200,25 @@ static cache_slot *slot_for(cache_shard *sh, const char *key) {
     return &sh->slots[fnv1a(key) % SLOTS_PER_SHARD];
 }
 
-static int cache_lookup(const char *key, struct stat *sb) {
+// Returns 1 on a hit and fills *err with the saved errno (0 for a cached
+// success; *sb is only valid when *err == 0).  Returns 0 on a miss.
+static int cache_lookup(const char *key, struct stat *sb, int *err) {
     cache_shard *sh = &g_shards[fnv1a(key) % SHARDS];
     int hit = 0;
     pthread_mutex_lock(&sh->lock);
     cache_slot *s = slot_for(sh, key);
     if (s->key && strcmp(s->key, key) == 0) {
-        *sb = s->sb;
+        *err = s->err;
+        if (s->err == 0)
+            *sb = s->sb;
         hit = 1;
     }
     pthread_mutex_unlock(&sh->lock);
     return hit;
 }
 
-static void cache_store(const char *key, const struct stat *sb) {
+// Store a result: err == 0 caches the stat buffer, err != 0 caches a failure.
+static void cache_store(const char *key, const struct stat *sb, int err) {
     cache_shard *sh = &g_shards[fnv1a(key) % SHARDS];
     pthread_mutex_lock(&sh->lock);
     cache_slot *s = slot_for(sh, key);
@@ -217,8 +226,11 @@ static void cache_store(const char *key, const struct stat *sb) {
         free(s->key);
         s->key = strdup(key);
     }
-    if (s->key)
-        s->sb = *sb;
+    if (s->key) {
+        s->err = err;
+        if (err == 0)
+            s->sb = *sb;
+    }
     pthread_mutex_unlock(&sh->lock);
 }
 
@@ -237,7 +249,14 @@ static int cached_stat_like(char kind, const char *path, struct stat *sb,
     char key[2048];
     snprintf(key, sizeof key, "%c:%s", kind, path);
 
-    if (cache_lookup(key, sb)) {
+    int saved = 0;
+    if (cache_lookup(key, sb, &saved)) {
+        if (saved != 0) {
+            // Negative entry: repeat the original failure without a syscall.
+            atomic_fetch_add(&t_stat_neg_hits, 1);
+            errno = saved;
+            return -1;
+        }
         atomic_fetch_add(&t_stat_hits, 1);
         return 0;
     }
@@ -245,9 +264,18 @@ static int cached_stat_like(char kind, const char *path, struct stat *sb,
     atomic_fetch_add(&t_stat_misses, 1);
     uint64_t t0 = hoi4_shim_now_ns();
     int r = fn(path, sb);
+    saved = errno;
     atomic_fetch_add(&t_stat_ns, hoi4_shim_now_ns() - t0);
-    if (r == 0)
-        cache_store(key, sb);
+    if (r == 0) {
+        cache_store(key, sb, 0);
+    } else if (saved == ENOENT || saved == ENOTDIR) {
+        // Only "does not exist" failures are stable enough to cache; the path
+        // already passed should_cache(), so never the Paradox user dir.
+        cache_store(key, sb, saved);
+        atomic_fetch_add(&t_stat_neg_stores, 1);
+    }
+    // cache_store() may call malloc/free, which can clobber errno.
+    errno = saved;
     return r;
 }
 
@@ -285,15 +313,22 @@ static int shim_access(const char *path, int mode) {
     snprintf(key, sizeof key, "a:%s:%d", path, mode);
 
     // access() has no result struct: cache "allowed" as a zeroed stat slot.
+    // Only successes are stored here, but honour a negative entry if one is
+    // ever present under this key.
     struct stat dummy;
-    if (cache_lookup(key, &dummy)) {
+    int saved = 0;
+    if (cache_lookup(key, &dummy, &saved)) {
+        if (saved != 0) {
+            errno = saved;
+            return -1;
+        }
         atomic_fetch_add(&t_access_hits, 1);
         return 0;
     }
     int r = orig_access(path, mode);
     if (r == 0) {
         memset(&dummy, 0, sizeof dummy);
-        cache_store(key, &dummy);
+        cache_store(key, &dummy, 0);
     }
     return r;
 }
@@ -431,10 +466,13 @@ __attribute__((constructor)) static void shim_init(void) {
 
 void hoi4_shim_report_stat(FILE *f) {
     fprintf(f,
-            "stat:    calls=%llu hits=%llu misses=%llu skipped=%llu "
+            "stat:    calls=%llu hits=%llu misses=%llu neg_hits=%llu "
+            "neg_stores=%llu skipped=%llu "
             "syscall_time=%.1fms access_calls=%llu access_hits=%llu\n",
             (unsigned long long)t_stat_calls, (unsigned long long)t_stat_hits,
             (unsigned long long)t_stat_misses,
+            (unsigned long long)t_stat_neg_hits,
+            (unsigned long long)t_stat_neg_stores,
             (unsigned long long)t_stat_skipped, (double)t_stat_ns / 1e6,
             (unsigned long long)t_access_calls,
             (unsigned long long)t_access_hits);
@@ -444,4 +482,21 @@ void hoi4_shim_report_stat(FILE *f) {
             g_cpu_limit, (unsigned long long)t_sysctl_clamped,
             (unsigned long long)t_sysctl_mib_clamped,
             (unsigned long long)t_sysconf_clamped);
+}
+
+// Test-only (exported for test_prog): snapshot the stat-cache counters.
+// Any pointer may be NULL.
+void hoi4_shim_test_stat_counters(uint64_t *calls, uint64_t *hits,
+                                  uint64_t *neg_hits, uint64_t *neg_stores,
+                                  uint64_t *skipped) {
+    if (calls)
+        *calls = t_stat_calls;
+    if (hits)
+        *hits = t_stat_hits;
+    if (neg_hits)
+        *neg_hits = t_stat_neg_hits;
+    if (neg_stores)
+        *neg_stores = t_stat_neg_stores;
+    if (skipped)
+        *skipped = t_stat_skipped;
 }
