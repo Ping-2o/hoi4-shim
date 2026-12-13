@@ -48,13 +48,17 @@ enum site_id {
     SITE_XCHG_STATE_2,
     SITE_WORKER_DEC,
     SITE_WORKER_INC,
+    SITE_PEACE_VFUNC5,
+    SITE_THEATRE_BEGIN,
+    SITE_THEATRE_END,
     SITE_COUNT
 };
 
 typedef enum {
     SITE_LAYER_ZLIB = 1,
     SITE_LAYER_XCHG = 2,
-    SITE_LAYER_WORKER = 3
+    SITE_LAYER_WORKER = 3,
+    SITE_LAYER_PEACE = 4
 } site_layer;
 
 typedef enum {
@@ -65,7 +69,8 @@ typedef enum {
 typedef enum {
     SITE_GROUP_NONE = 0,
     SITE_GROUP_STREAM = 1,   // z_stream state: all-or-nothing
-    SITE_GROUP_STATELESS = 2 // crc32/adler32: independent
+    SITE_GROUP_STATELESS = 2, // crc32/adler32: independent
+    SITE_GROUP_PEACE = 3     // peace batching: all three hooks or none
 } site_group;
 
 // Static description of one site.  The array lives in sites.c.

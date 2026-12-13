@@ -21,6 +21,8 @@ src/
   shim.c       stat/lstat/access cache, sysctl/sysconf CPU clamp, stat counters
   hook.c       zlib near-5 hooks, stream ownership tracking, trampolines
   patch.c      xchg -> mov and worker ref-transfer byte patches, rollback
+  peace.c      peace-conference batching hooks (off by default)
+  peace_scope.h  header-only TLS scope bookkeeping for peace.c and its test
   alloc.c      mimalloc zone install + foreign-pointer forwarding
   sites.c      the site table, masked matcher/scanner, sites.ini, fingerprint
   sites.h      site descriptors, resolution states, public helpers
@@ -38,6 +40,7 @@ test/
   test_alloc.c mimalloc zone + foreign pointers
   test_patch.c xchg -> mov semantics and refusal paths
   test_sites.c masked scanner + sites.ini parser
+  test_peace.c peace TLS bookkeeping, prologue windows, patch bytes
 packaging/     launcher app, install/uninstall, QUICKSTART, config templates
 ```
 
@@ -53,6 +56,8 @@ Every layer is a `__attribute__((constructor))` in the dylib:
    installs the zlib hooks.
 5. `patch_init` calls `hoi4_shim_sites_init()` (idempotent) and applies the
    byte patches.
+6. `peace_init` resolves the three peace sites and, only when
+   `HOI4_SHIM_PATCH_PEACE=1`, installs the batching hooks (all-or-nothing).
 
 `hoi4_shim_sites_init()` is idempotent and must stay callable from any
 constructor: it loads the config, reads the fingerprint, resolves every site,
@@ -190,6 +195,10 @@ without re-testing under Rosetta.
 * `test_patch` - checks the xchg -> mov rewrite preserves the stored value and
   refuses mismatches.
 * `test_sites` - checks the masked scanner and the sites.ini parser.
+* `test_peace` - checks the peace TLS scope bookkeeping, the 1.17 prologue
+  windows (whole instructions) and a jump write/rollback on prologue stubs.
+  With a game binary (argv or `HOI4_SHIM_TEST_GAME`) it also verifies the
+  embedded signature windows against the file.
 
 `make test` also runs `test_prog` once more in a throwaway `HOME` with
 `HOI4_SHIM_LOG_LEVEL=debug` and checks that the log file and `last-run.txt`

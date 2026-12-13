@@ -98,6 +98,7 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_ZLIB=0` | `1` | Disable the zlib layer |
 | `HOI4_SHIM_PATCH_XCHG=0` | `1` | Disable the xchg patches |
 | `HOI4_SHIM_PATCH_WORKER=0` | `1` | Disable the worker ref-transfer patches |
+| `HOI4_SHIM_PATCH_PEACE=1` | `0` | Enable peace-conference batching (needs the replay test) |
 | `HOI4_SHIM_MIMALLOC=0` | `1` | Do not install the mimalloc zone |
 | `HOI4_SHIM_SITES_INI=PATH` | user config | Use another sites.ini |
 | `HOI4_SHIM_LOG_LEVEL=...` | `info` | `error`, `warn`, `info`, `debug`, `trace` |

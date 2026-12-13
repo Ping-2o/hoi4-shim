@@ -68,4 +68,22 @@ int hoi4_shim_patch_text_seq(void *target, const unsigned char *expect,
                             size_t expect_len, size_t patch_off,
                             const unsigned char *bytes, size_t len);
 
+// Generic near-5 hook install for a resolved NEAR_HOOK site in the central
+// table (used by layers outside zlib, e.g. peace.c).
+//
+// The site's masked signature is verified at its resolved target, a
+// trampoline is created when the descriptor asks for one, and the first five
+// bytes are rewritten as a relative JMP to the descriptor's thunk.  On success
+// *trampoline (when non-NULL) receives the relocated-prologue trampoline.
+//
+// Returns 0 on success, -1 on bad arguments/unresolved site/mismatch, -2 if
+// already installed, -3 if the trampoline or jump range could not be made, or
+// -4 if the page could not be made writable.
+int hoi4_shim_install_site_hook(int id, void **trampoline);
+
+// Restore the five saved bytes of a hook installed by
+// hoi4_shim_install_site_hook() and mark it uninstalled.  The trampoline is
+// intentionally not unmapped: a thread could still be executing it.
+void hoi4_shim_remove_site_hook(int id);
+
 #endif // HOI4_SHIM_HOOK_H

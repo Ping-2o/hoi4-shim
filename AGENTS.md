@@ -31,6 +31,8 @@ An x86_64 (Rosetta 2) shim dylib that loads into Hearts of Iron IV on macOS via
 src/shim.c      stat cache, CPU clamp, entry point
 src/hook.c      near-5 hook engine, zlib thunks, stream ownership
 src/patch.c     in-place byte patches (xchg->mov)
+src/peace.c     peace-conference batching hooks (off by default)
+src/peace_scope.h  header-only TLS scope bookkeeping (unit-tested)
 src/alloc.c     mimalloc zone install and malloc interposition
 src/sites.c     central site table, masked-signature resolver, sites.ini
 src/log.c       leveled logging (stderr + rotating file)
@@ -83,5 +85,6 @@ network. `clang` and `cmake` are required.
 
 `HOI4_SHIM_STAT`, `HOI4_SHIM_CPUS`, `HOI4_SHIM_STATS`, `HOI4_SHIM_ZLIB`,
 `HOI4_SHIM_ZLIB_STATS`, `HOI4_SHIM_MIMALLOC`, `HOI4_SHIM_MIMALLOC_STATS`,
-`HOI4_SHIM_PATCH_XCHG`, `HOI4_SHIM_PATCH_WORKER`, `HOI4_SHIM_PATCH_STATS`, `HOI4_SHIM_LOG`,
+`HOI4_SHIM_PATCH_XCHG`, `HOI4_SHIM_PATCH_WORKER`, `HOI4_SHIM_PATCH_PEACE`,
+`HOI4_SHIM_PATCH_STATS`, `HOI4_SHIM_PEACE_STATS`, `HOI4_SHIM_LOG`,
 `HOI4_SHIM_LOG_LEVEL`, `HOI4_SHIM_REPORT`, `HOI4_SHIM_SITES_INI`.

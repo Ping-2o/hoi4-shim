@@ -4,9 +4,13 @@
 
 * Added `docs/peace-conference.md`: call-graph analysis of
   `CPeaceConference::vFunc_5` (`0x101248200`), the 1.17 theatre rebuild
-  bundle (`0x100a674b0` / `0x100a67540`), and a proposed coalescing hook
-  design with its replay test.  No runtime behavior changed and no patch was
-  added, because no deferral could be proven safe statically.
+  bundle (`0x100a674b0` / `0x100a67540`), the coalescing hook design and its
+  replay test.
+* Added the peace batching hooks (`HOI4_SHIM_PATCH_PEACE=1`, off by default):
+  a thread-local scope around `vFunc_5` that suppresses the inner theatre
+  begin/end pairs and replays one flush at the end, with counters
+  (`HOI4_SHIM_PEACE_STATS=1`) and all-or-nothing fail-open installation.
+  The in-game replay test has not been run, so the knob stays off.
 
 ## 1.1.0 - 2026-12-13
 

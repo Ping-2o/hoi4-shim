@@ -1,15 +1,17 @@
 # Peace-conference main-thread freeze: vFunc_5 and the theatre rebuild bundle
 
-Status: **analysis / design note only, no byte patch.**  A deferral patch could
-not be proven safe from static evidence alone, so per the shim rules (fail
-open, never guess) nothing was patched.  This document records the call-graph
-findings, the one coalescing mechanism that does exist in 1.17, the exact hook
-design that would implement batching, and the replay test that must prove it
-before any patch is written.
+Status: **batching hooks implemented behind `HOI4_SHIM_PATCH_PEACE=1`, off by
+default.**  The hooks are runtime-only, signature-guarded and fail-open; the
+in-game replay test below has not been run yet, so the knob stays off until it
+passes.  This document records the call-graph findings, the one coalescing
+mechanism that does exist in 1.17, the implemented hook design, its counters,
+and the replay test that must prove the deferral before the knob is enabled by
+default.
 
 All addresses are unslid VM addresses of the 1.17 x86_64 build
 (`LC_UUID D7EC9213-B425-327C-BE2A-2DCF08F369E4`), disassembled with
-`llvm-objdump --disassemble` on the binary file (no Binary Ninja, no game run).
+`otool -tvV` (or `llvm-objdump --disassemble`) on the binary file (no Binary
+Ninja, no game run).
 
 ## TL;DR
 
@@ -212,7 +214,7 @@ Several of these already hold one bundle across a large block of work, which is
 evidence that the game treats deferral across many mutations as valid.  But
 none of them is provably "one per treaty/state" without a runtime trace.
 
-## 4. Why no byte patch was written
+## 4. Why the patch is off by default
 
 A safe coalescing patch must prove three things statically:
 
@@ -229,57 +231,87 @@ serve stale fronts/areas if (2) fails, and the shim's fail-open rule forbids
 guesswork.  Skipping a callback call outright would also skip the state
 mutation itself, which is plainly wrong.
 
-## 5. Proposed hook design (to be implemented only after the replay test)
+## 5. Hook design (implemented, off by default)
 
 All three sites resolve by masked byte window and are skipped if not unique.
 
 | site | address | prologue (verified bytes) | copy_len | thunk |
 | --- | --- | --- | --- | --- |
-| `PEACE_VFUNC5` | `0x101248200` | `55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec c8` | 6 | batch scope |
+| `PEACE_VFUNC5` | `0x101248200` | `55 48 89 e5 41 57` | 6 | batch scope |
 | `THEATRE_BEGIN` | `0x100a674b0` | `55 48 89 e5 48 83 ec 10` | 8 | depth |
-| `THEATRE_END` | `0x100a67540` | `55 48 89 e5 53 48 83 ec 18` | 5 | depth / defer |
+| `THEATRE_END` | `0x100a67540` | `55 48 89 e5 53` | 5 | depth / defer |
 
-Mechanism (thread-local, main thread only):
+Whole-instruction check (re-verified with `otool -tvV` on the 1.17 binary and
+asserted by `test_peace`):
+
+* `PEACE_VFUNC5`: `push rbp` (1) + `mov rbp,rsp` (3) + `push r15` (2) = 6.
+* `THEATRE_BEGIN`: `push rbp` (1) + `mov rbp,rsp` (3) + `sub rsp,0x10` (4) = 8.
+* `THEATRE_END`: `push rbp` (1) + `mov rbp,rsp` (3) + `push rbx` (1) = 5.
+
+The site signatures are longer than the copied prologues so they are unique in
+`__TEXT` even without the address hint: 32 bytes for `PEACE_VFUNC5`, 23 for
+`THEATRE_BEGIN`, 15 for `THEATRE_END`.  The 14 begin and 14 end call sites were
+re-counted in this pass (`callq 0x100a674b0` x14, `callq 0x100a67540` x14).
+
+Mechanism (thread-local scope, main thread only; implemented in
+`src/peace.c` and `src/peace_scope.h`):
 
 ```
 peace_vfunc5_thunk(self, cmd, id):
-    outermost = (tls.batch++ == 0)
-    r = trampoline_vfunc5(self, cmd, id)
-    if (--tls.batch == 0 && tls.pending) {
-        tls.pending = 0
-        if (theatre_depth() == 0) { trampoline_begin(); trampoline_end(); }
-    }
-    return r
+    if peace_enter(tls):            # outermost only
+        hold_begin()               # trampoline_begin(); depth++
+    frame = cleanup(peace_leave)   # runs on return and on unwinding
+    return trampoline_vfunc5(self, cmd, id)
 
-theatre_begin_thunk():
-    if (tls.batch) { tls.shim_depth++; return; }
-    return trampoline_begin()
+cleanup(peace_leave):
+    if peace_leave(tls):           # outermost only
+        hold_end()                 # trampoline_end(); depth--
+                                   # (depth == 0 here means we flushed)
+
+theatre_begin_thunk():             # game's own inner pairs keep running
+    depth++; trampoline_begin()
 
 theatre_end_thunk():
-    if (tls.batch && tls.shim_depth) {
-        tls.shim_depth--;
-        if (theatre_depth() == 0) tls.pending = 1;   // a flush was due here
-        return;
-    }
-    return trampoline_end()
+    depth--; trampoline_end()
+    if in_scope and depth > 0: suppressed++
+    if in_scope and depth == 0: re-begin()   # unbalanced inner pair consumed
+                                            # our held reference: re-arm
 ```
 
-Why the counters stay consistent: a suppressed pair has net zero effect on the
-game's real counters (begin + end), so the real counters never go negative and
-the debug assert (`both > 0` at end) never fires.  The only reordered effect is
-the zero-transition flush, which is replayed once at the end of the scope.
-Nested bundles inside the scope keep their normal refcount behaviour.
+Why the counters stay consistent: the shim only ever adds a balanced
+begin/end pair around the scope, so the game's own counters never go negative
+and the debug assert (`both > 0` at end) never fires.  Inner bundles keep their
+normal refcount behaviour; they simply cannot reach the zero transition while
+our reference is held.  If an outer bundle is already open at entry, our end
+returns the depth to where it was and that outer bundle's end performs the
+rebuild.
+
+The begin/end hooks maintain a shadow depth so we can tell whether our end was
+the zero transition (telemetry) and detect the pathological case where an
+unbalanced inner end consumes the held reference; the shim then begins again
+so its own end stays balanced.  Correctness never depends on the shadow being
+exact: the held begin/end pair is always issued.
+
+Exceptional exits: the cleanup attribute issues the held end on unwinding;
+`peace.c` is built with `-fexceptions` so this also runs while a game exception
+unwinds through the thunk.  A non-main thread passes straight through to the
+trampolines: the bundle counters are plain globals owned by the game thread.
 
 Knobs and integration:
 
-* `HOI4_SHIM_PATCH_PEACE=0|1` (propose default `0` until the replay test
-  passes), `HOI4_SHIM_PEACE_STATS=1` for flush counts and max deferred depth.
-* New site ids in `src/sites.h`, rows in `src/sites.c` (`SITE_LAYER_PEACE`,
-  `SITE_KIND_NEAR_HOOK`, group `SITE_GROUP_NONE`), thunks in a new
-  `src/peace.c` following the `hook.c` trampoline pattern; rollback restores
-  the saved prologue bytes under the same "no thread in game text" check.
-* Fail-open: any unresolved site disables the whole PEACE group (all three are
-  needed - a begin/end hook without the scope hook would defer forever).
+* `HOI4_SHIM_PATCH_PEACE=0|1` (default `0` until the replay test passes),
+  `HOI4_SHIM_PEACE_STATS=1` for the counters.
+* Site ids `SITE_PEACE_VFUNC5`, `SITE_THEATRE_BEGIN`, `SITE_THEATRE_END` in
+  `src/sites.h`, rows in `src/sites.c` (`SITE_LAYER_PEACE`,
+  `SITE_KIND_NEAR_HOOK`, group `SITE_GROUP_PEACE`), thunks in `src/peace.c`
+  following the `hook.c` trampoline pattern.  `hoi4_shim_install_site_hook()`
+  / `hoi4_shim_remove_site_hook()` in `hook.c` are the generic install and
+  rollback helpers; rollback restores the saved prologue bytes under the same
+  "no thread in game text" check.
+* Fail-open: the resolver marks the whole PEACE group `GROUP_OFF` when any
+  member is unresolved, and `peace.c` refuses to install unless all three are
+  resolved (all three are needed - a begin/end hook without the scope hook
+  would defer forever, a scope hook without them would double-count).
 
 Residual risks to check in the test: cross-thread begin/end during the scope
 (the flush spawns TBB work, so the scope must end before the flush), exception
@@ -303,9 +335,10 @@ Procedure:
 4. Compare the post-conference saves: state owner/controller, cores/claims,
    buildings, puppets, faction membership, demilitarized zones must be
    byte-identical after the game's own save normalisation.
-5. Instrumented invariants: at each batch end `pending == 0`,
-   `shim_depth == 0`, real counters `== 0`; total flushes with the patch
-   should equal the number of outermost bundles, not the number of treaties;
+5. Instrumented invariants: at each scope end `batch == 0` and the held
+   begin has been ended exactly once; `rearmed == 0`; real counters return to
+   their entry value.  With the patch, `flushes` should equal the number of
+   outermost rounds that started at depth zero, not the number of treaties;
    max single stall must drop and total time must not regress.
 6. Abort conditions: any save diff, any assert, any counter underflow, or any
    change in AI behaviour (the AI reads fronts between bids, so a stale read
@@ -315,3 +348,48 @@ If the trace shows the peace path already holds one bundle for the whole
 round, the patch is unnecessary and the freeze is elsewhere (for example the
 per-entry work inside `0x100a65a50`, where the O(N+M) area matching mentioned
 in the reference would live).  That alternative was not located in this pass.
+
+## 7. Implementation on this branch
+
+Files: `src/peace.c` (thunks, install/rollback, counters), `src/peace_scope.h`
+(header-only TLS bookkeeping, unit-tested directly), `src/peace.h` (report),
+`src/sites.c` / `src/sites.h` (three site rows, `SITE_LAYER_PEACE`,
+`SITE_GROUP_PEACE`), `src/hook.c` / `src/hook.h` (generic
+`hoi4_shim_install_site_hook` / `hoi4_shim_remove_site_hook`),
+`src/report.c` (peace section), `test/test_peace.c` +
+`test/test_peace_stubs.S`.
+
+Counters (`HOI4_SHIM_PEACE_STATS=1` and the `last-run.txt` summary):
+
+| counter | meaning |
+| --- | --- |
+| `rounds` | outermost `vFunc_5` entries (peace rounds) |
+| `inner_ends` | game bundle ends seen while a scope was active |
+| `suppressed` | inner ends that did not reach depth zero (no rebuild) |
+| `flushes` | scope ends that reached depth zero (one rebuild each) |
+| `rearmed` | inner ends that consumed the held reference and forced a re-begin |
+| `max_batch` | deepest `vFunc_5` re-entrancy seen |
+
+Offline verification done in this pass:
+
+* `test_peace` checks the TLS scope (plain, nested, inner ends with and without
+  a zero transition, unwinding leave, stale leave).
+* `test_peace` verifies the three embedded 1.17 windows against the binary
+  when given its path, and asserts `copy_len` is a whole-instruction boundary.
+* `test_peace` writes and rolls back a 5-byte jump on assembly stubs carrying
+  the exact 1.17 prologues.
+* `make test` stays green and
+  `./dist/hoi4-shim-doctor --game /Users/pauyedin/Documents/hoi4.app` reports
+  all 17 sites `[hint]`, `result: OK`.
+
+Residual risk: a `longjmp`/`terminate` style exit that bypasses unwinding would
+leave the TLS scope open (rebuilds stay suppressed until the process ends).
+The game uses C++ exceptions, which the `-fexceptions` cleanup handles; this is
+recorded rather than guessed around.
+
+Still missing before enabling by default: the in-game replay in section 6.
+Specifically, it must show that the deferred rebuild is pure recomputation and
+that no code between flips reads derived theatre/area state (the runtime
+targets of the two `boost::function` invocations and the command-object
+virtuals are not statically resolvable), and that the post-conference save is
+identical.  Until then `HOI4_SHIM_PATCH_PEACE` defaults to `0`.
