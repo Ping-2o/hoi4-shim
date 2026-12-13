@@ -31,7 +31,7 @@ SETTINGS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-ve
 
 .PHONY: all test dist doctor clean fmt zlib-ng mimalloc settings test_settings
 
-all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle
+all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle test_render_init test_render_init_guard.dylib
 
 # Fetch zlib-ng only if it is not already vendored under third_party/.
 $(ZNG_DIR)/CMakeLists.txt:
@@ -193,6 +193,17 @@ test_swizzle: test/test_swizzle.m src/render.h
 	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
 	  -o $@ test/test_swizzle.m -lobjc -Wl,-undefined,dynamic_lookup
 
+# Constructor-path regression: no AppKit, render layer enabled at load.
+test_render_init: test/test_render_init.m
+	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
+	  -o $@ test/test_render_init.m -lobjc
+
+# Inserted before shim.dylib: hooks objc_getClass so a constructor-time
+# NSApplication lookup aborts.
+test_render_init_guard.dylib: test/test_render_init_guard.m
+	$(CC) -arch $(ARCH) -O1 -Wall -dynamiclib -mmacosx-version-min=10.13 \
+	  -o $@ test/test_render_init_guard.m -lobjc
+
 testfile:
 	@echo hello > $@
 
@@ -206,6 +217,7 @@ test: all testfile test_settings
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_peace
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_PATCH_RENDER=0 ./test_render
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_swizzle
+	DYLD_INSERT_LIBRARIES=$(PWD)/test_render_init_guard.dylib:$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_PATCH_RENDER=1 ./test_render_init
 	@tmp=$$(mktemp -d); \
 	HOME=$$tmp HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=1 HOI4_SHIM_STATS=1 \
 	  HOI4_SHIM_LOG_LEVEL=debug \
@@ -239,5 +251,5 @@ fmt:
 	fi
 
 clean:
-	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle testfile
+	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle test_render_init test_render_init_guard.dylib testfile
 	rm -rf $(OBJ) $(DIST)

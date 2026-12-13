@@ -2,102 +2,143 @@
 
 An x86_64 (Rosetta 2) compatibility shim for **Hearts of Iron IV** on Apple
 Silicon macOS.  It is a dylib injected with `DYLD_INSERT_LIBRARIES`; it never
-modifies the game on disk.
+modifies the game or its bundle on disk.
 
-The shim is deliberately fail-open: every hook is resolved from a byte
-signature, verified before it is installed, and skipped (leaving the native
-code untouched) when the running game build does not match.
+The shim is fail-open: every hook is found by a byte signature, checked before
+it is installed, and skipped (leaving native code untouched) when the running
+game build does not match.  It currently knows **21 sites** across five layers.
 
-## Layers
+---
 
-| Layer | What it does | Why |
-|---|---|---|
-| stat cache | Caches successful `stat`/`lstat`/`access` probes under the game directory | HOI4 probes thousands of asset paths at startup; under Rosetta each syscall is expensive |
-| CPU clamp | Clamps `hw.logicalcpu`, `hw.ncpu`, `sysctl` MIB and `sysconf` to the number of P-cores | TBB sizes its pool from the logical CPU count, which oversubscribes on hybrid Apple CPUs |
-| zlib-ng | Redirects the game's statically linked zlib 1.2.8 entry points to zlib-ng (`ZLIB_COMPAT`) with 5-byte jumps | zlib-ng is faster on x86_64; stream ownership is tracked so native streams keep working |
-| mimalloc | Installs the mimalloc malloc zone and wraps its entry points | Faster allocation, and foreign pointers are forwarded to their owning zone |
-| xchg patch | Rewrites two `xchg` state-release stores to plain `mov` stores | On x86_64 TSO a `mov` store is already a release store; `xchg` is a locked operation |
-| worker patch | Removes the mutex-protected `lock inc/dec` reference transfer in `CTaskThread::Run` | The consumer can take the queue slot's reference directly; two locked ops per task become none |
-| peace batching | Holds one refcounted theatre rebuild across `CPeaceConference::vFunc_5`, releasing it on every exit | The rebuild fires per treaty/state flip; batching makes it once per peace round |
-| render throttle | Caps the visual frame rate while the simulation is running (30 FPS), boosts on input, keeps full rate when paused; optional 15 FPS quiet mode | The render stage costs ~28% of the main thread at speed 5; skipping half its frames removes about half of that without touching input or audio |
+## Start here (users)
 
-### Feature status
+### What it does, in plain words
 
-| Feature | Default | Status |
-|---|---|---|
-| stat cache, CPU clamp, zlib-ng, mimalloc, xchg, worker | on | Enabled in production; validated by live runs |
-| peace batching (`HOI4_SHIM_PATCH_PEACE`) | off | Implemented and unit-tested; the in-game replay test has not been run |
-| render throttle (`HOI4_SHIM_PATCH_RENDER`) | off | Implemented and unit-tested; no clean A/B yet (see [docs/PROFILE_1946.md](docs/PROFILE_1946.md)) |
+Hearts of Iron IV on macOS is an Intel program running under Rosetta 2.  The
+shim gives that process faster file checks, faster memory allocation and
+unpacking, and removes a few unnecessary locked operations in the game's
+worker threads.  Two optional experimental layers can also cap the frame rate
+while time is running and batch peace-conference work.
 
-The two optional layers are off by default because neither has a clean
-before/after measurement yet.  Enable one at a time with the environment
-variable or the launcher config (see [Configuration](#configuration)).
+Everything happens inside the running game process.  Nothing is written into
+the game's files, and removing the shim restores the original behaviour.
 
-## Quick start (end user)
+### Requirements
+
+* An Apple Silicon Mac with **Rosetta 2** available (macOS offers to install it
+  the first time an Intel app runs).
+* Hearts of Iron IV for macOS, from Steam or a direct install.  The game binary
+  must be the x86_64 build.
+* No `sudo`: the installer writes only to your home folder and (when possible)
+  `/Applications`.
+
+The shim itself is built for macOS 10.13 or newer; the game has its own, higher
+macOS requirements.
+
+### Install
+
+The release folder (`dist/`) contains `install.sh`, the shim, the doctor, the
+two apps and the default config.  In Terminal:
 
 ```sh
 cd dist
 sh install.sh
 ```
 
-This installs the shim, config, doctor and launcher under
-`~/Library/Application Support/hoi4-shim/` and puts `HOI4 Shim.app` in
-`/Applications` (or `~/Applications` when `/Applications` is not writable).
-No `sudo` is needed.
+The installer:
 
-Start the game from **HOI4 Shim.app** instead of the normal icon.  The same
-install also puts **HOI4 Shim Settings.app** next to it: a small window with
-checkboxes for every patch (section [Настройки](#настройки) below).
+* copies `shim.dylib`, `hoi4-shim-doctor`, `sites.ini` and `config` to
+  `~/Library/Application Support/hoi4-shim/`;
+* installs **HOI4 Shim.app** (the launcher) and **HOI4 Shim Settings.app** in
+  `/Applications` when that folder is writable, otherwise in `~/Applications`;
+* looks for the game in the usual Steam/direct locations and writes
+  `GAME_APP` into the config.
 
-If the game lives somewhere unusual, edit the launcher config:
+If the shim is already installed and you only want the apps, copy the two
+`.app` bundles to `/Applications` (or `~/Applications`).  They read the shim
+and config from `~/Library/Application Support/hoi4-shim/`.
 
-```
-~/Library/Application Support/hoi4-shim/config
-```
+### Launch the game
 
-```
-GAME_APP=/path/to/hoi4.app
-```
+Start Hearts of Iron IV from **HOI4 Shim.app**, not from the normal icon.  The
+launcher injects the shim and passes all arguments through to the game.
 
-### Настройки
-
-`HOI4 Shim Settings.app` открывает простое окно с галочками. Оно меняет тот
-же файл `~/Library/Application Support/hoi4-shim/config`, сохраняет резервную
-копию `config.bak` и **не запускает игру**.
-
-| Переключатель | Что делает | По умолчанию | Риск |
-| --- | --- | --- | --- |
-| Ускорение рабочих потоков | Убирает лишние блокировки между потоками игры. | Вкл | Низкий |
-| Быстрые атомарные операции | Заменяет медленные атомарные операции на быстрые. | Вкл | Низкий |
-| Быстрая распаковка | Быстрее распаковывает файлы игры (карты, сохранения). | Вкл | Низкий |
-| Быстрый менеджер памяти | Быстрее выделяет память. | Вкл | Низкий |
-| Кэш проверок файлов | Запоминает проверки файлов игры. | Вкл | Низкий |
-| Пропуск лишних кадров | Пропускает лишние кадры на высокой скорости - меньше нагрузки на видеочип. | Выкл | Средний: экспериментальный |
-| Ускорение мирных конференций | Ускоряет мирные конференции. | Выкл | Средний: экспериментальный |
-| Ядра процессора | Сколько ядер отдать игре. | Производительные ядра | Меньше - тише и холоднее, но медленнее |
-
-Если после изменения что-то пошло не так, верните прежний файл:
+From Steam, the normal Play button bypasses the launcher.  Either add
+**HOI4 Shim.app** as a non-Steam shortcut, or set Steam
+**Hearts of Iron IV -> Properties -> Launch Options** to:
 
 ```sh
-cp "$HOME/Library/Application Support/hoi4-shim/config.bak" \
-   "$HOME/Library/Application Support/hoi4-shim/config"
-```
-
-### Starting from Steam
-
-Steam launches the game directly, so the launcher app is bypassed.  Either add
-the launcher as a non-Steam shortcut, or in Steam use
-**Hearts of Iron IV -> Properties -> Launch Options**:
-
-```
 DYLD_INSERT_LIBRARIES="$HOME/Library/Application Support/hoi4-shim/shim.dylib" %command%
 ```
 
-Remove that line to start the game without the shim.  The launcher also finds a
-game installed in the default Steam library
-(`~/Library/Application Support/Steam/steamapps/common/Hearts of Iron IV/hoi4.app`).
+Remove that line to launch the game without the shim.
 
-### Uninstall
+### Settings app
+
+**HOI4 Shim Settings.app** opens a small window with checkboxes (the UI is in
+Russian).  It edits the same
+`~/Library/Application Support/hoi4-shim/config` file as the launcher, keeps a
+backup as `config.bak`, and **never launches the game**.
+
+| Toggle (UI) | What it does | Key | Default |
+|---|---|---|---|
+| Ускорение рабочих потоков | Removes an unnecessary locked reference transfer in worker threads | `HOI4_SHIM_PATCH_WORKER` | **on** |
+| Быстрые атомарные операции | Rewrites two locked `xchg` stores to plain `mov` stores | `HOI4_SHIM_PATCH_XCHG` | **on** |
+| Быстрая распаковка (zlib-ng) | Routes the game's zlib calls to zlib-ng | `HOI4_SHIM_ZLIB` | **on** |
+| Быстрый менеджер памяти | Installs the mimalloc malloc zone | `HOI4_SHIM_MIMALLOC` | **on** |
+| Кэш проверок файлов | Caches read-only file checks under the game folder | `HOI4_SHIM_STAT` | **on** |
+| Пропуск лишних кадров | Caps the visual frame rate while the simulation runs | `HOI4_SHIM_PATCH_RENDER` | **off** (experimental) |
+| Ускорение мирных конференций | Batches one theatre rebuild per peace round | `HOI4_SHIM_PATCH_PEACE` | **off** (experimental) |
+| Ядра процессора | CPU limit given to the game | `HOI4_SHIM_CPUS` | performance-core count |
+
+The two experimental layers are off by default because neither has a clean
+before/after measurement yet (see
+[docs/PROFILE_1946.md](docs/PROFILE_1946.md)).
+
+### Troubleshooting
+
+**The game updated and the shim stopped helping.**  The shim reads the game's
+`LC_UUID`.  When it changes, hints are ignored, the executable text is scanned
+again, and `sites.ini` is rewritten with the new addresses.  Check the result:
+
+```sh
+"$HOME/Library/Application Support/hoi4-shim/hoi4-shim-doctor" \
+    --game /Applications/hoi4.app
+```
+
+A site reported as `[scan]` is fine.  A `[miss]` means the signature itself
+must be updated (see [Adding or updating a site](#adding-or-updating-a-site)).
+
+**The launcher says the game was not found.**  Set `GAME_APP` in
+`~/Library/Application Support/hoi4-shim/config` to the `hoi4.app` bundle (not
+to the binary inside it).
+
+**The game starts but nothing changes.**  Check `last-run.txt` and the log.  If
+every site says `miss`, the game build changed.
+
+**The game crashes at launch.**  Isolate a layer by disabling them:
+
+```sh
+HOI4_SHIM_STAT=0 HOI4_SHIM_ZLIB=0 HOI4_SHIM_MIMALLOC=0 \
+HOI4_SHIM_PATCH_XCHG=0 HOI4_SHIM_PATCH_WORKER=0 \
+HOI4_SHIM_PATCH_RENDER=0 HOI4_SHIM_PATCH_PEACE=0 \
+"/Applications/HOI4 Shim.app/Contents/MacOS/hoi4-shim"
+```
+
+Use `~/Applications/...` instead if the app was installed there.  Re-enable
+them one at a time.  A crash is more likely to come from a partially matching
+game build than from a missing signature.
+
+**The shim is ignored (`dyld: Library not loaded`).**  The game must be the
+x86_64 build and must not have a hardened runtime that forbids injection.  The
+current HOI4 macOS build is x86_64 and ad-hoc signed.  A future signed build
+with library validation would refuse `DYLD_INSERT_LIBRARIES`.
+
+**Disable everything.**  Set every patch key to `0` in the config (or remove
+the `DYLD_INSERT_LIBRARIES` line from Steam).  Starting the game normally never
+loads the shim.
+
+**Uninstall.**
 
 ```sh
 sh uninstall.sh
@@ -106,15 +147,16 @@ sh uninstall.sh
 It removes the launcher, shim, config and logs.  `sites.ini` is backed up to
 `~/Library/Application Support/hoi4-shim-backup/` first.
 
+---
+
 ## Configuration
 
 ### Launcher config
 
-`~/Library/Application Support/hoi4-shim/config` is read by the launcher app.
-It takes one `KEY=VALUE` per line; blank lines and `#` comments are ignored.
-Only `GAME_APP` and known `HOI4_SHIM_*` keys are exported to the game, so an
-unrelated variable in the file is harmless.  The shipped template lists every
-knob commented out with its default:
+`~/Library/Application Support/hoi4-shim/config` is read by the launcher and
+by the Settings app.  One `KEY=VALUE` per line; blank lines and `#` comments are
+ignored.  Only `GAME_APP` and known `HOI4_SHIM_*` keys are exported, so a typo
+or an unrelated variable cannot leak into the game.
 
 ```sh
 GAME_APP=/Applications/hoi4.app
@@ -128,9 +170,12 @@ GAME_APP=/Applications/hoi4.app
 # HOI4_SHIM_CPUS=4
 ```
 
+The shipped template lists every knob commented out with its default.
+
 ### sites.ini
 
-`~/Library/Application Support/hoi4-shim/sites.ini` (created on first run):
+`~/Library/Application Support/hoi4-shim/sites.ini` can override one site at a
+time:
 
 ```ini
 [inflate]
@@ -146,7 +191,7 @@ enabled = 0
 
 Unknown sections and keys are ignored.  The zlib stream sites are
 all-or-nothing: if one member of the stream group cannot be resolved, the whole
-group is skipped so a native stream can never meet zlib-ng state.
+group is skipped so native zlib state can never meet zlib-ng state.
 
 ### Environment variables
 
@@ -157,16 +202,21 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_CACHE_ANY=1` | off | Cache every path (test only) |
 | `HOI4_SHIM_ZLIB=0` | `1` | Disable the zlib layer |
 | `HOI4_SHIM_PATCH_XCHG=0` | `1` | Disable the xchg patches |
-| `HOI4_SHIM_PATCH_WORKER=0` | `1` | Disable the worker ref-transfer patches |
-| `HOI4_SHIM_PATCH_PEACE=1` | `0` | Enable peace-conference batching (needs the replay test) |
-| `HOI4_SHIM_PEACE_REL32=1` | off | Resolve peace begin/end by decoding calls from a caller anchor |
-| `HOI4_SHIM_PATCH_RENDER=1` | `0` | Enable the render throttle (no clean A/B yet) |
-| `HOI4_SHIM_RENDER_FPS` | `30` | Render cap while the simulation runs |
-| `HOI4_SHIM_RENDER_QUIET=1` | off | Drop to 15 FPS after 2 s idle when paused |
+| `HOI4_SHIM_PATCH_WORKER=0` | `1` | Disable the worker patches |
+| `HOI4_SHIM_PATCH_PEACE=1` | `0` | Enable peace-conference batching |
+| `HOI4_SHIM_PEACE_REL32=1` | off | Resolve peace begin/end by decoding calls |
+| `HOI4_SHIM_PATCH_RENDER=1` | `0` | Enable the render throttle |
+| `HOI4_SHIM_RENDER_FPS` | `30` | Active-mode frame cap |
+| `HOI4_SHIM_RENDER_QUIET=1` | off | Enable quiet mode |
+| `HOI4_SHIM_RENDER_QUIET_FPS` | `15` | Quiet-mode frame cap |
+| `HOI4_SHIM_RENDER_TICK_MS` | `80` | "Simulation is running" window |
+| `HOI4_SHIM_RENDER_INPUT_MS` | `100` | Input boost window |
+| `HOI4_SHIM_RENDER_QUIET_MS` | `2000` | Idle time before quiet mode |
+| `HOI4_SHIM_RENDER_ROLLBACK=1` | off | Restore hook bytes at exit |
 | `HOI4_SHIM_RENDER_STATS=1` | off | Render-throttle counters |
 | `HOI4_SHIM_MIMALLOC=0` | `1` | Do not install the mimalloc zone |
-| `HOI4_SHIM_SITES_INI=PATH` | user config | Use another sites.ini |
-| `HOI4_SHIM_FORCE_RESCAN=1` | off | Ignore hints/overrides and rescan `__TEXT` |
+| `HOI4_SHIM_SITES_INI=PATH` | user config | Use another `sites.ini` |
+| `HOI4_SHIM_FORCE_RESCAN=1` | off | Ignore hints and rescan `__TEXT` |
 | `HOI4_SHIM_NO_HINTS=1` | off | Never use a hint; always scan |
 | `HOI4_SHIM_LOG_LEVEL=...` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `HOI4_SHIM_LOG=PATH` | `~/Library/Logs/hoi4-shim.log` | Log file; `0` disables it |
@@ -174,99 +224,198 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_REPORT=0` | auto | `0` never writes `last-run.txt`, `1` always |
 | `HOI4_SHIM_SITES_STATS=1` | off | Log every site resolution |
 | `HOI4_SHIM_ZLIB_STATS=1` | off | Per-hook zlib counters |
-| `HOI4_SHIM_MIMALLOC_STATS=1` | off | mimalloc counters + heap stats |
+| `HOI4_SHIM_MIMALLOC_STATS=1` | off | mimalloc counters and heap stats |
 | `HOI4_SHIM_PATCH_STATS=1` | off | Per-site patch counters |
+| `HOI4_SHIM_PEACE_STATS=1` | off | Peace-layer counters |
 
-The log file rotates at 2 MB and keeps one backup (`hoi4-shim.log.1`).
+---
 
-## Results
+## Logs, run summary and doctor
 
-[`docs/PROFILE_1946.md`](docs/PROFILE_1946.md) has the 1946-save profile.
-Short version, speed 5, main thread:
-
-* render/UI-gfx is the largest shim-relevant cost: **28.4%** agent-classified
-  (22.2% by an exact-anchor recount), then AI update 15.8%, Cocoa UI 4.8%,
-  trigger eval 1.5% and supply 0.6%.
-* The render-throttle run measured a render/UI union of **11.1%**, but the
-  sample windows interacted with a capture and the totals differ (670 vs 1366
-  main-thread samples), so it is **not a clean A/B**.
-* Peace batching targets the serial 350-byte vFunc_5 dispatcher and the
-  theatre begin/end bundle; it changes how often the rebuild runs, so no
-  standalone percentage is claimed.
-
-All of these numbers are noisy single-save samples, not a controlled
-benchmark.
-
-## Diagnostics
-
-* `~/Library/Logs/hoi4-shim.log` - leveled log.
-* `~/Library/Application Support/hoi4-shim/last-run.txt` - summary of the last
-  game run: game UUID/version, per-site resolution, per-layer counters and
-  elapsed time.  Written when at least one site resolved (i.e. inside the game)
+* **Log:** `~/Library/Logs/hoi4-shim.log`, rotated at 2 MB with one backup
+  (`hoi4-shim.log.1`).  `HOI4_SHIM_LOG_LEVEL=debug` makes it verbose;
+  `HOI4_SHIM_LOG=0` disables the file (diagnostics still go to stderr).
+* **Last run:** `~/Library/Application Support/hoi4-shim/last-run.txt` records
+  the game UUID/version, every site resolution, per-layer counters and elapsed
+  time.  It is written when at least one site resolved (i.e. inside the game)
   unless `HOI4_SHIM_REPORT` says otherwise.
-* `hoi4-shim-doctor` - checks an install **without starting the game**:
+* **Doctor:** checks an install without starting the game:
 
 ```sh
 "$HOME/Library/Application Support/hoi4-shim/hoi4-shim-doctor" \
     --game /Applications/hoi4.app
 ```
 
-It verifies the game path and architecture, the game version fingerprint, the
-shim architecture, the sites.ini syntax, and every site signature against the
-`hoi4` binary on disk.  Exit code 0 means everything matched.
+It verifies the game path and architecture, the version fingerprint, the shim
+architecture, the `sites.ini` syntax, and every site signature against the
+`hoi4` binary on disk.  Exit code 0 means everything matched (`1` a check
+failed, `2` usage/path error).
 
-## Troubleshooting
+---
 
-**The game starts but nothing changes.**  Check `last-run.txt` and the log.  If
-every site says `miss`, the game build changed - update the signatures (below).
+## Developing
 
-**The launcher says the game was not found.**  Set `GAME_APP` in the launcher
-config.  It must point at `hoi4.app`, not at the binary inside it.
+More detail is in [docs/DEVELOPING.md](docs/DEVELOPING.md).  The render layer's
+anchors, safety analysis and A/B plan are in
+[docs/render-throttle.md](docs/render-throttle.md); peace batching is in
+[docs/peace-conference.md](docs/peace-conference.md).
 
-**The game crashes immediately.**  Remove the launcher, or set
-`HOI4_SHIM_ZLIB=0 HOI4_SHIM_PATCH_XCHG=0 HOI4_SHIM_MIMALLOC=0` in the
-environment to isolate the layer.  The shim is fail-open, so a crash is more
-likely to come from a partially matching build than from a missing signature.
+### Architecture and file map
 
-**`dyld: Library not loaded` / the shim is ignored.**  The game binary must be
-x86_64 and must not have a hardened runtime that forbids injection.  The
-current HOI4 macOS build is x86_64 and ad-hoc signed, so injection works.  A
-future signed build with library validation would refuse it.
+`shim.dylib` is injected into the x86_64 game process under Rosetta 2.  Every
+change is in-process and guarded by a verified byte signature.
 
-## Updating signatures for a new game patch
+```
+src/
+  shim.c         stat/lstat/access cache, sysctl/sysconf CPU clamp, counters
+  hook.c         zlib near-5 hooks, stream ownership, trampolines
+  patch.c        xchg -> mov and worker ref-transfer patches, rollback
+  peace.c        peace-conference batching hooks (off by default)
+  peace_scope.h  header-only TLS scope bookkeeping
+  alloc.c        mimalloc zone install + foreign-pointer forwarding
+  render.c       render throttle, input stamping, deferred sendEvent: swizzle
+  sites.c        site table, masked matcher/scanner, sites.ini, LC_UUID
+  sites.h        site descriptors and resolution states
+  hook.h         zlib ids and test entry points
+  patch.h        patch layer API
+  log.c/.h       leveled logging (stderr + rotating file)
+  report.c/.h    end-of-run summary
+  version.h      shim version string
+  exports.txt    exported test ABI
+tools/doctor.c   offline install/signature checker
+test/            offline tests for every layer
+packaging/       launcher, install/uninstall, config templates, apps
+docs/            developing notes, profiles, per-layer design
+```
 
-1. Run the doctor against the new binary:
+### The 21 sites and five layers
 
-   ```sh
-   ./hoi4-shim-doctor --game /Applications/hoi4.app
-   ```
+| Layer | Sites | Examples | Default |
+|---|---|---|---|
+| zlib | 10 | `inflateInit2_`, `inflate`, `deflate`, `crc32`, `adler32`, reset entry points | on |
+| xchg | 2 | `XCHG_STATE_1`, `XCHG_STATE_2` | on |
+| worker | 2 | `WORKER_DEC`, `WORKER_INC` | on |
+| peace | 3 | `PEACE_VFUNC5`, `THEATRE_BEGIN`, `THEATRE_END` | off |
+| render | 4 | `RENDER_FRAME`, `TICK_HOURLY`, `INPUT_MOUSE`, `INPUT_KEY` | off |
 
-2. A site that reports `[scan]` still works: the shim scans and finds it
-   automatically.  Optionally copy the printed address into `sites.ini` as
-   `vmaddr` to make startup cheaper.
-3. A site that reports `[miss]` needs a new signature.  Disassemble the new
-   `hoi4` binary around the old address (or find the equivalent function), take
-   the first bytes of the function prologue, and replace the byte array for
-   that site in `src/sites.c`.  Keep the window long enough to be unique and
-   short enough to survive compiler noise; wildcard bytes with a `mask` when a
-   single byte varies.
-4. Rebuild and re-run the doctor and `make test`.
+The stat cache and CPU clamp are interposed libc calls, not entries in the
+site table, so the 21 counted sites are the ones the doctor resolves.
 
-If only addresses moved, no code change is needed - the scan resolves sites by
-signature.
+### Startup and the deferred render swizzle
 
-## Building
+Every layer is a `__attribute__((constructor))` in the dylib.  Constructors may
+only do plain data/TLS/mutex work.  In particular the render layer installs its
+hooks and the SDL input fallback from the constructor, but it defers the
+`-[NSApplication sendEvent:]` swizzle to the first main-thread render frame:
+looking up `NSApplication` too early can run `+[NSApplication initialize]`
+before AppKit's run loop exists, which recurses in `malloc` under the mimalloc
+zone.  The swizzle is installed once (CAS-guarded), only when `NSApp` is
+non-nil, and the SDL fallback stays until it succeeds.  Tick stamping and the
+frame limiter work with either input source.  Full design:
+[docs/render-throttle.md](docs/render-throttle.md).
+
+### Site resolution and LC_UUID rescan
+
+Each site has a masked signature, an unslid `vmaddr_hint`, a kind (near hook or
+byte patch) and a safety group.  Resolution first tries the hint (or a
+configured `vmaddr`) when it lies in executable memory and the mask matches.
+Otherwise it scans the executable `__TEXT` range: exactly one match is
+`SCAN`, none is `MISS`, more than one is `AMBIGUOUS`.
+
+`sites.ini` starts with the main executable's `LC_UUID`, read through
+`_NSGetMachExecuteHeader()` (image 0 is the inserted dylib under Rosetta):
+
+* **match** - hints and manual overrides are tried first;
+* **mismatch** - the game updated: hints/overrides are ignored, `__TEXT` is
+  rescanned, and the file is rewritten atomically (temp file + `fsync` +
+  `rename`, old content in `sites.ini.bak`) with the new UUID and scanned
+  addresses.  Comments, `enabled` flags and manual `vmaddr` lines are kept.
+  A read-only home or a non-regular `HOI4_SHIM_SITES_INI` only logs a warning.
+
+`HOI4_SHIM_FORCE_RESCAN=1` forces the rescan; `HOI4_SHIM_NO_HINTS=1` disables
+hints without rewriting.  The file is only rewritten when at least one site
+resolved, so a non-game process never clobbers it.
+
+### Test suite
+
+`make test` runs the offline binaries with the shim injected; it never launches
+the game.
+
+* `test_prog` - stat cache and CPU clamp; also checks the log and
+  `last-run.txt` in a throwaway `HOME`.
+* `test_hook` - zlib hook install and stream routing.
+* `test_alloc` - mimalloc zone and foreign pointers.
+* `test_patch` - xchg -> mov semantics and refusal paths.
+* `test_sites` - masked scanner, `sites.ini` parser/merge, UUID rescan.
+* `test_peace` - peace TLS bookkeeping, prologue windows, patch bytes.
+* `test_render` - limiter core with a fake clock and the shared input stamp.
+* `test_swizzle` - `method_exchangeImplementations` on a dummy ObjC class.
+* `test_render_init` - loads the shim with the render layer enabled into a
+  process that links no AppKit; a guard dylib aborts on any `NSApplication`
+  lookup during load, proving the constructor path does not touch it.
+
+### Adding or updating a site
+
+1. Add an id to `enum site_id` in `src/sites.h`.  Do not reorder the zlib ids:
+   `test/test_hook.c` uses them as an ABI.
+2. Add a row to `g_table` in `src/sites.c` with a masked signature taken from
+   the game binary.
+3. If it is hooked, add runtime state and a thunk in the owning layer, then
+   `hoi4_shim_sites_set_thunk(id, thunk)`.
+4. Add the section name to `packaging/sites.ini` and the template comment.
+5. Add it to the report if it has counters.
+6. Run `make test` and the doctor against the game app.
+
+If only addresses moved, no code change is needed: the signature scan finds
+them.  If a site is `[miss]`, disassemble around the old address, take the new
+prologue bytes, and update the signature (wildcard bytes with a mask when one
+byte varies).
+
+### Rosetta 2 gotchas
+
+These explain why the code looks the way it does; do not "simplify" them
+without re-testing under Rosetta.
+
+* **`dlsym(RTLD_NEXT, ...)` can return our own replacement.**  Read the
+  original from the `__DATA,__interpose` table's `replacee` slot instead.
+  Calling `dlsym` from a constructor can also deadlock on dyld's lock.
+* **`_dyld_get_image_header(0)` is not the main executable.**  Use
+  `_NSGetMachExecuteHeader()`.
+* **`__PAGEZERO` spans the low 4 GB but is not mapped.**  An address check must
+  require `VM_PROT_READ` (and `VM_PROT_EXECUTE` for hints).
+* **`xchg` -> `mov` is valid only because the old value is discarded.**  `mov`
+  is a release store on x86 TSO; re-verify that assumption for a new site.
+* **Do not suspend threads while patching.**  `thread_suspend()` on Rosetta's
+  helper threads can deadlock.  Hooks are installed from constructors, before
+  the game starts its own threads.
+
+### Branch and merge workflow
+
+`main` is the stable line.  Do work on a topic branch, preferably in its own
+git worktree so the main checkout stays usable:
+
+```sh
+git switch -c fix/my-change main
+# edit, build, test
+make test
+git add -A && git commit -m "fix: ..."
+git switch main
+git merge --no-ff fix/my-change
+```
+
+Keep each branch focused, run `make test` before committing, and do not rewrite
+history that others may have based work on.  Merge commits are the norm in this
+repository.
+
+### Build
 
 ```sh
 make            # shim, doctor and test binaries
-make test       # offline hook/alloc/patch/sites/log-report tests
+make test       # all offline tests
 make doctor GAME=/Applications/hoi4.app
 make dist       # end-user package in dist/
 make fmt        # clang-format when available
 ```
 
-Vendored dependencies live in `third_party/` (zlib-ng, mimalloc).  See
-[docs/DEVELOPING.md](docs/DEVELOPING.md) for the architecture, the Rosetta
-gotchas and the test layout, and
-[docs/render-throttle.md](docs/render-throttle.md) for the render throttle's
-anchors, safety analysis and A/B check.
+The first build downloads and builds zlib-ng and mimalloc into `third_party/`
+(so it needs network); `clang` and `cmake` are required.

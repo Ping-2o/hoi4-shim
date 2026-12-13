@@ -7,7 +7,8 @@ game's speed or pause variables: it infers "time is running" from a hook on the
 hourly simulation tick (plus the `CTaskThread::Run` entry, derived from the
 already-resolved `WORKER_INC` site) and "the user is here" from a swizzle of
 `-[NSApplication sendEvent:]`, which sees every mouse move/click/scroll/key
-event.  If AppKit is not loaded the SDL Cocoa mouse/key hooks are the fallback.
+event.  The SDL Cocoa mouse/key hooks are installed first as the fallback, and
+the swizzle is deferred until AppKit is safely initialized (see below).
 
 All addresses are unslid VM addresses of the 1.17 x86_64 build
 (`LC_UUID D7EC9213-B425-327C-BE2A-2DCF08F369E4`); `fileoff = vmaddr - 0x100000000`.
@@ -38,6 +39,34 @@ The Cocoa event pump is the platform layer around `0x102513e80` (it calls
 `nextEventMatchingMask:` through `objc_msgSend`; the binary imports no
 `SDL_PollEvent`, SDL is statically linked).  Audio is `SSDLAudioContext::
 AudioUpdateFunc` (`0x1027a02f0`) on its own audio thread.
+
+## Deferred sendEvent: install
+
+The shim's constructors run before the game's threads and before AppKit's run
+loop.  Looking up `NSApplication` there (even through `objc_getClass`) can run
+`+[NSApplication initialize]`, and inside the mimalloc zone that initialization
+recurses in `malloc` (`_malloc_type_zone_malloc_outlined` <->
+`_malloc_zone_malloc_instrumented_or_legacy`) until the stack guard aborts the
+process.  This was the startup crash with `HOI4_SHIM_PATCH_RENDER=1`.
+
+Construction-time work is therefore limited to plain data, TLS and mutexes:
+
+1. The render/tick hooks and the SDL `INPUT_MOUSE`/`INPUT_KEY` fallback hooks
+   are installed from the constructor.  No Objective-C message is sent.
+2. The first call of the render-frame thunk on the **main thread**
+   (`pthread_main_np()`) attempts the swizzle.  A CAS on `g_swizzle_state`
+   makes sure only one thread installs it and that it succeeds exactly once.
+3. Before looking the class up, the installer reads the `NSApp` global with
+   `dlsym(RTLD_DEFAULT, "NSApp")` - a data read, not a message - and gives up
+   quietly if it is still nil.  It then requires the `NSApplication` class and
+   the `sendEvent:` method to exist.
+4. The SDL fallback stays installed while the swizzle is pending or
+   unavailable.  After a successful exchange the fallback hooks are removed on
+   the same (main) thread, so no input thunk can be executing.
+
+The tick stamps and the limiter never depend on the swizzle: they read the same
+`g_last_tick_ns` / `g_last_input_ns` atomics whether input comes from
+`sendEvent:` or from the SDL hooks.
 
 ## What is skipped, and why it is safe
 
@@ -131,6 +160,11 @@ swizzled, and `boost` counts frames drawn because of the input boost.
 * `test/test_swizzle.m` builds a dummy ObjC class, exchanges `sendEvent:` with
   a replacement via the objc runtime, checks the replacement runs and still
   reaches the original exactly once, then restores it.
+* `test/test_render_init.m` loads the shim with `HOI4_SHIM_PATCH_RENDER=1` into
+  a process that links no AppKit.  A guard dylib inserted first hooks
+  `objc_getClass` and aborts on an `NSApplication` lookup, so the test passes
+  only if the constructor path never touches the class; it also asserts AppKit
+  is not in the process.
 * `test/test_hook.c` installs `RENDER_FRAME` on a synthetic stub and verifies
   both paths: the draw path returns the body's sentinel, the skip path returns
   early without entering the body, and the input boost draws again.

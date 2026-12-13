@@ -9,7 +9,9 @@
 #include "report.h"
 #include "sites.h"
 
+#include <dlfcn.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -104,12 +106,26 @@ static _Atomic uint64_t g_input_events;
 static _Atomic uint64_t g_tick_stamps;
 static _Atomic int g_swizzle_ok;
 
+// Deferred sendEvent: install.  0 = pending, 1 = one thread is installing,
+// 2 = installed.  Only the main thread may attempt it, and only after AppKit
+// has initialized (see maybe_install_send_event_swizzle()).
+enum {
+    SWIZZLE_PENDING = 0,
+    SWIZZLE_INSTALLING = 1,
+    SWIZZLE_DONE = 2
+};
+static _Atomic int g_swizzle_state;
+static Class g_swizzle_class; // kept for rollback; never re-looked-up
+static int g_swizzle_fail_logged;
+
 static const int g_ids[] = {SITE_RENDER_FRAME, SITE_TICK_HOURLY, SITE_INPUT_MOUSE,
                             SITE_INPUT_KEY};
 enum { SITE_N = sizeof g_ids / sizeof g_ids[0] };
 static int g_installed[SITE_N];
 
 typedef uint64_t (*tramp6)(void *, void *, void *, void *, void *, void *);
+
+static void maybe_install_send_event_swizzle(void);
 
 static tramp6 g_render_tramp;
 static tramp6 g_tick_tramp;
@@ -179,6 +195,7 @@ static int render_should_skip(void) {
 
 static uint64_t thunk_render(void *a, void *b, void *c, void *d, void *e,
                              void *f) {
+    maybe_install_send_event_swizzle();
     if (g_enabled && render_should_skip())
         return 0;
     [[clang::musttail]] return g_render_tramp(a, b, c, d, e, f);
@@ -283,24 +300,83 @@ int hoi4_shim_swizzle_restore(void *cls, const char *sel_name) {
 }
 
 static int install_send_event_swizzle(void) {
+    // Never call objc_getClass() before AppKit has initialized: merely looking
+    // up NSApplication can run +[NSApplication initialize], which recurses in
+    // malloc when the mimalloc zone is already installed.  NSApp is a plain
+    // AppKit global, so reading it through dlsym() sends no message at all.
+    id *nsapp = (id *)dlsym(RTLD_DEFAULT, "NSApp");
+    if (!nsapp || !*nsapp) {
+        if (!g_swizzle_fail_logged) {
+            hoi4_log(HOI4_LOG_DEBUG,
+                     "render: NSApp not ready, deferring sendEvent: swizzle");
+            g_swizzle_fail_logged = 1;
+        }
+        return -1;
+    }
     void *cls = (void *)objc_getClass("NSApplication");
     if (!cls) {
-        hoi4_log(HOI4_LOG_WARN,
-                 "render: NSApplication not loaded, SDL input hooks stay");
+        if (!g_swizzle_fail_logged) {
+            hoi4_log(HOI4_LOG_WARN,
+                     "render: NSApplication not loaded, SDL input hooks stay");
+            g_swizzle_fail_logged = 1;
+        }
         return -1;
     }
     int r = hoi4_shim_swizzle_exchange(cls, "sendEvent:",
                                       (void *)send_event_replacement,
                                       (void **)&g_orig_send_event);
     if (r != 0) {
-        hoi4_log(HOI4_LOG_WARN,
-                 "render: sendEvent: swizzle failed (%d), SDL input hooks stay",
-                 r);
+        if (!g_swizzle_fail_logged) {
+            hoi4_log(HOI4_LOG_WARN,
+                     "render: sendEvent: swizzle failed (%d), SDL input hooks "
+                     "stay",
+                     r);
+            g_swizzle_fail_logged = 1;
+        }
         return -1;
     }
+    g_swizzle_class = (Class)cls;
     atomic_store(&g_swizzle_ok, 1);
     hoi4_log(HOI4_LOG_INFO, "render: swizzled -[NSApplication sendEvent:]");
     return 0;
+}
+
+static void uninstall_one(int idx);
+
+// Runs from the render-frame thunk once AppKit is up.  The SDL mouse/key hooks
+// are installed first and stay in place until this succeeds, so input keeps
+// working while the swizzle is pending or unavailable.
+static void maybe_install_send_event_swizzle(void) {
+    if (!g_enabled)
+        return;
+    if (atomic_load_explicit(&g_swizzle_state, memory_order_acquire) ==
+        SWIZZLE_DONE)
+        return;
+    // sendEvent: is a main-thread method; never touch AppKit elsewhere.
+    if (!pthread_main_np())
+        return;
+
+    int expected = SWIZZLE_PENDING;
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_swizzle_state, &expected, SWIZZLE_INSTALLING,
+            memory_order_acq_rel, memory_order_acquire))
+        return;
+
+    if (install_send_event_swizzle() == 0) {
+        // sendEvent: now sees every event.  Drop the SDL fallbacks; we are on
+        // the main thread, so no input thunk can be executing right now.
+        uninstall_one(2);
+        uninstall_one(3);
+        g_input_mouse_tramp = NULL;
+        g_input_key_tramp = NULL;
+        atomic_store_explicit(&g_swizzle_state, SWIZZLE_DONE,
+                              memory_order_release);
+    } else {
+        // Keep the fallback and try again on a later frame (NSApp may not
+        // exist yet during very early frames).
+        atomic_store_explicit(&g_swizzle_state, SWIZZLE_PENDING,
+                              memory_order_release);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +417,13 @@ static int install_one(int idx, void *thunk, tramp6 *slot) {
     }
     g_installed[idx] = 1;
     return 0;
+}
+
+static void uninstall_one(int idx) {
+    if (!g_installed[idx])
+        return;
+    hoi4_shim_near_hook_uninstall(g_ids[idx]);
+    g_installed[idx] = 0;
 }
 
 // Hook the worker-loop entry derived from the resolved WORKER_INC site.  The
@@ -391,11 +474,12 @@ void hoi4_shim_render_rollback(void) {
         g_worker_hooked = 0;
     }
     if (atomic_load(&g_swizzle_ok)) {
-        void *cls = (void *)objc_getClass("NSApplication");
-        if (cls)
-            hoi4_shim_swizzle_restore(cls, "sendEvent:");
+        if (g_swizzle_class)
+            hoi4_shim_swizzle_restore(g_swizzle_class, "sendEvent:");
+        g_swizzle_class = Nil;
         g_orig_send_event = NULL;
         atomic_store(&g_swizzle_ok, 0);
+        atomic_store(&g_swizzle_state, SWIZZLE_PENDING);
     }
     g_render_tramp = NULL;
     g_tick_tramp = NULL;
@@ -434,21 +518,22 @@ __attribute__((constructor)) static void render_init(void) {
     int ok = 0;
     ok += install_one(0, (void *)thunk_render, &g_render_tramp) == 0;
     ok += install_one(1, (void *)thunk_tick, &g_tick_tramp) == 0;
-    // sendEvent: covers every input event; the SDL hooks are only the fallback
-    // when the class/selector is absent.
-    if (install_send_event_swizzle() != 0) {
-        ok += install_one(2, (void *)thunk_input_mouse, &g_input_mouse_tramp) == 0;
-        ok += install_one(3, (void *)thunk_input_key, &g_input_key_tramp) == 0;
-    }
+    // The SDL mouse/key hooks are the fallback and are installed first.  The
+    // sendEvent: swizzle is deferred to the first main-thread render frame
+    // (maybe_install_send_event_swizzle) because touching NSApplication from a
+    // constructor can run +[NSApplication initialize] before AppKit's run loop
+    // exists, which recurses in malloc under the mimalloc zone.
+    ok += install_one(2, (void *)thunk_input_mouse, &g_input_mouse_tramp) == 0;
+    ok += install_one(3, (void *)thunk_input_key, &g_input_key_tramp) == 0;
     install_worker_entry();
 
     hoi4_log(HOI4_LOG_INFO,
-             "render: %d/%d hooks installed, swizzle=%d worker=%d (active<=%u "
-             "ms cap=%u fps, input<=%u ms boost, quiet=%d/%u ms cap=%u fps)",
-             ok, SITE_N, atomic_load(&g_swizzle_ok), g_worker_hooked,
-             g_policy.tick_active_ms, g_policy.fps_active,
-             g_policy.input_boost_ms, g_policy.quiet_enabled,
-             g_policy.quiet_ms, g_policy.fps_quiet);
+             "render: %d/%d hooks installed, swizzle=deferred worker=%d "
+             "(active<=%u ms cap=%u fps, input<=%u ms boost, quiet=%d/%u ms "
+             "cap=%u fps)",
+             ok, SITE_N, g_worker_hooked, g_policy.tick_active_ms,
+             g_policy.fps_active, g_policy.input_boost_ms,
+             g_policy.quiet_enabled, g_policy.quiet_ms, g_policy.fps_quiet);
 }
 
 __attribute__((destructor)) static void render_fini(void) {
