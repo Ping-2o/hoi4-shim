@@ -35,24 +35,24 @@ line to override it for launches from **HOI4 Shim.app**:
 `HOI4_SHIM_LOG_LEVEL=debug` makes the log verbose.  See README.md for the full
 list and docs/PROFILE_1946.md for the current profile results.
 
-## Настройки
+## Settings
 
-Вместо ручного редактирования файла можно открыть **HOI4 Shim Settings.app**
-(ставится рядом с лаунчером). Окно с галочками меняет тот же конфиг, сохраняет
-резервную копию `config.bak` и не запускает игру.
+Instead of editing the file by hand, open **HOI4 Shim Settings.app** (installed
+next to the launcher). The checkbox window edits the same config, keeps a
+`config.bak` backup and does not launch the game.
 
-| Переключатель | Что делает | По умолчанию | Риск |
+| Toggle | What it does | Default | Risk |
 | --- | --- | --- | --- |
-| Ускорение рабочих потоков | Убирает лишние блокировки между потоками игры. | Вкл | Низкий |
-| Быстрые атомарные операции | Заменяет медленные атомарные операции на быстрые. | Вкл | Низкий |
-| Быстрая распаковка | Быстрее распаковывает файлы игры. | Вкл | Низкий |
-| Быстрый менеджер памяти | Быстрее выделяет память. | Вкл | Низкий |
-| Кэш проверок файлов | Запоминает проверки файлов игры. | Вкл | Низкий |
-| Пропуск лишних кадров | Пропускает лишние кадры на высокой скорости - меньше нагрузки на видеочип. | Выкл | Средний: экспериментальный |
-| Ускорение мирных конференций | Ускоряет мирные конференции. | Выкл | Средний: экспериментальный |
-| Ядра процессора | Сколько ядер отдать игре. | Производительные ядра | Меньше - тише и холоднее, но медленнее |
+| Worker thread speedup | Removes extra locks between the game's threads. | On | Low |
+| Fast atomic operations | Replaces slow atomic operations with fast ones. | On | Low |
+| Fast unpacking | Unpacks game files faster. | On | Low |
+| Fast memory manager | Allocates memory faster. | On | Low |
+| File check cache | Remembers game file checks. | On | Low |
+| Skip extra frames | Skips extra frames at high speed - less load on the graphics chip. | Off | Medium: experimental |
+| Peace conference speedup | Speeds up peace conferences. | Off | Medium: experimental |
+| CPU cores | How many cores to give the game. | Performance cores | Fewer - quieter and cooler, but slower |
 
-Если что-то пошло не так, верните прежний конфиг:
+If something goes wrong, restore the previous config:
 
     cp ~/Library/Application\ Support/hoi4-shim/config.bak \
        ~/Library/Application\ Support/hoi4-shim/config

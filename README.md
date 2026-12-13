@@ -75,21 +75,21 @@ Remove that line to launch the game without the shim.
 
 ### Settings app
 
-**HOI4 Shim Settings.app** opens a small window with checkboxes (the UI is in
-Russian).  It edits the same
+**HOI4 Shim Settings.app** opens a small window with checkboxes.  It edits the
+same
 `~/Library/Application Support/hoi4-shim/config` file as the launcher, keeps a
 backup as `config.bak`, and **never launches the game**.
 
 | Toggle (UI) | What it does | Key | Default |
 |---|---|---|---|
-| Ускорение рабочих потоков | Removes an unnecessary locked reference transfer in worker threads | `HOI4_SHIM_PATCH_WORKER` | **on** |
-| Быстрые атомарные операции | Rewrites two locked `xchg` stores to plain `mov` stores | `HOI4_SHIM_PATCH_XCHG` | **on** |
-| Быстрая распаковка (zlib-ng) | Routes the game's zlib calls to zlib-ng | `HOI4_SHIM_ZLIB` | **on** |
-| Быстрый менеджер памяти | Installs the mimalloc malloc zone | `HOI4_SHIM_MIMALLOC` | **on** |
-| Кэш проверок файлов | Caches read-only file checks under the game folder | `HOI4_SHIM_STAT` | **on** |
-| Пропуск лишних кадров | Caps the visual frame rate while the simulation runs | `HOI4_SHIM_PATCH_RENDER` | **off** (experimental) |
-| Ускорение мирных конференций | Batches one theatre rebuild per peace round | `HOI4_SHIM_PATCH_PEACE` | **off** (experimental) |
-| Ядра процессора | CPU limit given to the game | `HOI4_SHIM_CPUS` | performance-core count |
+| Worker thread speedup | Removes an unnecessary locked reference transfer in worker threads | `HOI4_SHIM_PATCH_WORKER` | **on** |
+| Fast atomic operations | Rewrites two locked `xchg` stores to plain `mov` stores | `HOI4_SHIM_PATCH_XCHG` | **on** |
+| Fast unpacking (zlib-ng) | Routes the game's zlib calls to zlib-ng | `HOI4_SHIM_ZLIB` | **on** |
+| Fast memory manager | Installs the mimalloc malloc zone | `HOI4_SHIM_MIMALLOC` | **on** |
+| File check cache | Caches read-only file checks under the game folder | `HOI4_SHIM_STAT` | **on** |
+| Skip extra frames | Caps the visual frame rate while the simulation runs | `HOI4_SHIM_PATCH_RENDER` | **off** (experimental) |
+| Peace conference speedup | Batches one theatre rebuild per peace round | `HOI4_SHIM_PATCH_PEACE` | **off** (experimental) |
+| CPU cores | CPU limit given to the game | `HOI4_SHIM_CPUS` | performance-core count |
 
 The two experimental layers are off by default because neither has a clean
 before/after measurement yet (see
