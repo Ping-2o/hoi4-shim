@@ -83,7 +83,7 @@
           color:[NSColor secondaryLabelColor]];
 
     if (experimental) {
-        [self label:@"экспериментальный"
+        [self label:@"experimental"
                  at:NSMakeRect(430, y + 3, 180, 18)
                font:[NSFont systemFontOfSize:11 weight:NSFontWeightSemibold]
               color:[NSColor systemOrangeColor]];
@@ -92,7 +92,7 @@
 }
 
 - (void)buildUI {
-    [self label:@"Папка игры Hearts of Iron IV (hoi4.app):"
+    [self label:@"Hearts of Iron IV game folder (hoi4.app):"
              at:NSMakeRect(24, 20, 500, 20)
            font:[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]
           color:[NSColor labelColor]];
@@ -103,18 +103,18 @@
     [self addSubview:self.gameField];
 
     NSButton *choose = [[NSButton alloc] initWithFrame:NSMakeRect(552, 42, 130, 28)];
-    choose.title = @"Выбрать…";
+    choose.title = @"Choose…";
     choose.bezelStyle = NSBezelStyleRounded;
     choose.target = self;
     choose.action = @selector(chooseGame:);
     [self addSubview:choose];
 
-    [self label:@"Путь к игре. Сохраняется как GAME_APP."
+    [self label:@"Path to the game. Saved as GAME_APP."
              at:NSMakeRect(24, 72, 600, 18)
            font:[NSFont systemFontOfSize:11]
           color:[NSColor secondaryLabelColor]];
 
-    [self label:@"Патчи"
+    [self label:@"Patches"
              at:NSMakeRect(24, 100, 300, 20)
            font:[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold]
           color:[NSColor labelColor]];
@@ -123,48 +123,48 @@
     const CGFloat step = 54;
 
     [self toggleForKey:@"HOI4_SHIM_PATCH_WORKER"
-                 title:@"Ускорение рабочих потоков"
-           explanation:@"Убирает лишние блокировки между потоками — игра ровнее использует несколько ядер."
+                 title:@"Worker thread speedup"
+           explanation:@"Removes extra locks between threads - the game uses several cores more evenly."
           experimental:NO
                      y:y];
     y += step;
     [self toggleForKey:@"HOI4_SHIM_PATCH_XCHG"
-                 title:@"Быстрые атомарные операции"
-           explanation:@"Заменяет медленные атомарные операции на быстрые — меньше простоев."
+                 title:@"Fast atomic operations"
+           explanation:@"Replaces slow atomic operations with fast ones - less waiting."
           experimental:NO
                      y:y];
     y += step;
     [self toggleForKey:@"HOI4_SHIM_ZLIB"
-                 title:@"Быстрая распаковка (zlib-ng)"
-           explanation:@"Быстрее распаковывает файлы игры (карты, сохранения)."
+                 title:@"Fast unpacking (zlib-ng)"
+           explanation:@"Unpacks game files (maps, saves) faster."
           experimental:NO
                      y:y];
     y += step;
     [self toggleForKey:@"HOI4_SHIM_MIMALLOC"
-                 title:@"Быстрый менеджер памяти"
-           explanation:@"Быстрее выделяет память — меньше рывков при загрузке."
+                 title:@"Fast memory manager"
+           explanation:@"Allocates memory faster - fewer stutters while loading."
           experimental:NO
                      y:y];
     y += step;
     [self toggleForKey:@"HOI4_SHIM_STAT"
-                 title:@"Кэш проверок файлов"
-           explanation:@"Запоминает проверки файлов игры — быстрее загрузка."
+                 title:@"File check cache"
+           explanation:@"Remembers game file checks - faster loading."
           experimental:NO
                      y:y];
     y += step;
     [self toggleForKey:@"HOI4_SHIM_PATCH_RENDER"
-                 title:@"Пропуск лишних кадров"
-           explanation:@"Пропускает лишние кадры на высокой скорости — меньше нагрузки на видеочип."
+                 title:@"Skip extra frames"
+           explanation:@"Skips extra frames at high speed - less load on the graphics chip."
           experimental:YES
                      y:y];
     y += step;
     [self toggleForKey:@"HOI4_SHIM_PATCH_PEACE"
-                 title:@"Ускорение мирных конференций"
-           explanation:@"Ускоряет мирные конференции, собирая данные за один проход."
+                 title:@"Peace conference speedup"
+           explanation:@"Speeds up peace conferences by gathering data in one pass."
           experimental:YES
                      y:y];
 
-    [self label:@"Ядра процессора для игры"
+    [self label:@"CPU cores for the game"
              at:NSMakeRect(24, 510, 400, 20)
            font:[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]
           color:[NSColor labelColor]];
@@ -191,13 +191,13 @@
     self.cpusStepper.action = @selector(cpuStepperChanged:);
     [self addSubview:self.cpusStepper];
 
-    [self label:@"По умолчанию — число производительных ядер. Меньше ядер: тише и холоднее; больше: может не дать прироста."
+    [self label:@"Default: the number of performance cores. Fewer cores: quieter and cooler; more: may not help."
              at:NSMakeRect(24, 562, 660, 18)
            font:[NSFont systemFontOfSize:11]
           color:[NSColor secondaryLabelColor]];
 
     NSButton *cancel = [[NSButton alloc] initWithFrame:NSMakeRect(470, 600, 100, 32)];
-    cancel.title = @"Отмена";
+    cancel.title = @"Cancel";
     cancel.bezelStyle = NSBezelStyleRounded;
     cancel.target = self;
     cancel.action = @selector(cancel:);
@@ -205,7 +205,7 @@
     [self addSubview:cancel];
 
     NSButton *save = [[NSButton alloc] initWithFrame:NSMakeRect(580, 600, 116, 32)];
-    save.title = @"Сохранить";
+    save.title = @"Save";
     save.bezelStyle = NSBezelStyleRounded;
     save.target = self;
     save.action = @selector(save:);
@@ -273,8 +273,8 @@
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = NO;
     panel.treatsFilePackagesAsDirectories = NO;
-    panel.message = @"Выберите hoi4.app";
-    panel.prompt = @"Выбрать";
+    panel.message = @"Choose hoi4.app";
+    panel.prompt = @"Choose";
     if ([panel runModal] == NSModalResponseOK && panel.URL)
         self.gameField.stringValue = panel.URL.path;
 }
@@ -287,17 +287,17 @@
     if (![self.config save:&error]) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleCritical;
-        alert.messageText = @"Не удалось сохранить настройки";
-        alert.informativeText = error.localizedDescription ?: @"Неизвестная ошибка.";
+        alert.messageText = @"Could not save settings";
+        alert.informativeText = error.localizedDescription ?: @"Unknown error.";
         [alert runModal];
         return;
     }
 
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = @"Настройки сохранены";
+    alert.messageText = @"Settings saved";
     alert.informativeText =
-        @"Изменения применятся при следующем запуске игры через HOI4 Shim.";
+        @"Changes apply the next time you launch the game through HOI4 Shim.";
     [alert runModal];
     [NSApp terminate:nil];
 }
@@ -321,11 +321,11 @@
     NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:appMenuItem];
     NSMenu *appMenu = [[NSMenu alloc] init];
-    [appMenu addItemWithTitle:@"О программе HOI4 Shim Settings"
+    [appMenu addItemWithTitle:@"About HOI4 Shim Settings"
                       action:@selector(orderFrontStandardAboutPanel:)
                keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
-    [appMenu addItemWithTitle:@"Выйти" action:@selector(terminate:) keyEquivalent:@"q"];
+    [appMenu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     appMenuItem.submenu = appMenu;
     [NSApp setMainMenu:mainMenu];
 
@@ -336,8 +336,8 @@
     if (![config load:&error]) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleWarning;
-        alert.messageText = @"Не удалось открыть настройки";
-        alert.informativeText = error.localizedDescription ?: @"Показаны значения по умолчанию.";
+        alert.messageText = @"Could not open settings";
+        alert.informativeText = error.localizedDescription ?: @"Showing default values.";
         [alert runModal];
     }
 
@@ -347,7 +347,7 @@
                              NSWindowStyleMaskMiniaturizable)
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    self.window.title = @"Настройки HOI4 Shim";
+    self.window.title = @"HOI4 Shim Settings";
     self.window.contentView = [[SettingsView alloc] initWithConfig:config];
     self.window.delegate = self;
     [self.window center];

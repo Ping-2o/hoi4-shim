@@ -213,7 +213,7 @@ static NSString *FallbackTemplate(void) {
                                                          code:1
                                                      userInfo:@{
                                                          NSLocalizedDescriptionKey:
-                                                             @"Не удалось прочитать файл настроек."
+                                                             @"Could not read the settings file."
                                                      }];
             return NO;
         }
