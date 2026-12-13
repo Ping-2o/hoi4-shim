@@ -42,6 +42,13 @@ GAME_APP=/Applications/hoi4.app
 # Worker threads / CPU clamp.  Default: the performance-core count.
 # HOI4_SHIM_CPUS=4
 
+# P/E-core QoS pinning: main + (P-1) TBB workers on the P cluster, everything
+# else (audio, network, overlay, background) on the E cluster.  Default 1.
+# HOI4_SHIM_QOS=1
+
+# Override the QoS P-core budget for testing.  Default: P-core count.
+# HOI4_SHIM_P_CORES=4
+
 # ---------------------------------------------------------------------------
 # Optional tuning and diagnostics
 # ---------------------------------------------------------------------------

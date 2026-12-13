@@ -30,6 +30,8 @@ line to override it for launches from **HOI4 Shim.app**:
     HOI4_SHIM_MIMALLOC=1       # mimalloc zone (default 1)
     HOI4_SHIM_STAT=1           # stat cache (default 1)
     HOI4_SHIM_CPUS=4           # worker threads (default: P-core count)
+    HOI4_SHIM_QOS=1            # P/E-core QoS pinning (default 1)
+    HOI4_SHIM_P_CORES=4        # QoS P-core budget (default: P-core count)
 
 `HOI4_SHIM_REPORT=0` stops the end-of-run summary from being written, and
 `HOI4_SHIM_LOG_LEVEL=debug` makes the log verbose.  See README.md for the full

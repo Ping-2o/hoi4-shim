@@ -64,6 +64,7 @@ static void write_summary(FILE *f) {
     hoi4_shim_report_patch(f);
     hoi4_shim_report_peace(f);
     hoi4_shim_report_render(f);
+    hoi4_shim_report_qos(f);
 }
 
 __attribute__((destructor)) static void report_finish(void) {
