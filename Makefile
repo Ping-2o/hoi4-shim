@@ -26,7 +26,7 @@ DOCTOR    := hoi4-shim-doctor
 
 .PHONY: all test dist doctor clean fmt zlib-ng mimalloc
 
-all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites
+all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace
 
 # Fetch zlib-ng only if it is not already vendored under third_party/.
 $(ZNG_DIR)/CMakeLists.txt:
@@ -99,6 +99,11 @@ $(OBJ)/alloc.o: src/alloc.c $(MIM_DIR)/include/mimalloc.h src/report.h | $(OBJ)
 $(OBJ)/patch.o: src/patch.c src/patch.h src/hook.h src/sites.h src/log.h src/report.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -c -o $@ $<
 
+# -fexceptions so the cleanup attribute around vFunc_5 runs while a game
+# exception unwinds through the thunk.
+$(OBJ)/peace.o: src/peace.c src/peace.h src/peace_scope.h src/hook.h src/sites.h src/log.h src/report.h | $(OBJ)
+	$(CC) -arch $(ARCH) $(CFLAGS) -fexceptions -c -o $@ $<
+
 $(OBJ)/log.o: src/log.c src/log.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -c -o $@ $<
 
@@ -108,10 +113,10 @@ $(OBJ)/report.o: src/report.c src/report.h src/sites.h src/version.h | $(OBJ)
 $(OBJ)/doctor.o: tools/doctor.c src/sites.h | $(OBJ)
 	$(CC) -arch $(ARCH) $(CFLAGS) -Isrc -c -o $@ $<
 
-shim.dylib: $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB) src/exports.txt
+shim.dylib: $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB) src/exports.txt
 	$(CC) -arch $(ARCH) $(LDFLAGS) -mmacosx-version-min=10.13 \
 	  -Wl,-exported_symbols_list,src/exports.txt \
-	  -o $@ $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB)
+	  -o $@ $(OBJ)/shim.o $(OBJ)/hook.o $(OBJ)/sites.o $(OBJ)/alloc.o $(OBJ)/patch.o $(OBJ)/peace.o $(OBJ)/log.o $(OBJ)/report.o $(ZNG_LIB) $(MIM_LIB)
 
 # Offline support tool: links only the site table, the masked matcher and the
 # logger (no zlib-ng/mimalloc, no runtime hooks).
@@ -144,6 +149,12 @@ test_sites: test/test_sites.c src/sites.h
 	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
 	  -o $@ test/test_sites.c -Wl,-undefined,dynamic_lookup
 
+# Peace bookkeeping is header-only; the patch-byte check resolves
+# hoi4_shim_patch_text_seq from the injected shim at run time.
+test_peace: test/test_peace.c test/test_peace_stubs.S src/peace_scope.h src/hook.h
+	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
+	  -o $@ test/test_peace.c test/test_peace_stubs.S -Wl,-undefined,dynamic_lookup
+
 testfile:
 	@echo hello > $@
 
@@ -154,6 +165,7 @@ test: all testfile
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_MIMALLOC_STATS=1 ./test_alloc
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null ./test_patch
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null ./test_sites
+	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null ./test_peace
 	@tmp=$$(mktemp -d); \
 	HOME=$$tmp HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=1 HOI4_SHIM_STATS=1 \
 	  HOI4_SHIM_LOG_LEVEL=debug \
@@ -186,5 +198,5 @@ fmt:
 	fi
 
 clean:
-	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites testfile
+	rm -f shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace testfile
 	rm -rf $(OBJ) $(DIST)

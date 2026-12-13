@@ -101,6 +101,24 @@ static const unsigned char sig_worker_dec[] = {0xf0,0xff,0x4f,0x08,0x75,0x07,0x4
 static const unsigned char patch_worker_inc[] = {0x90,0x90,0x90,0x90};
 // jmp 0x102a16e70 (from 0x102a16e65), then four NOPs over the old dec bytes.
 static const unsigned char patch_worker_dec[] = {0xeb,0x0b,0x90,0x90,0x90,0x90};
+
+// Peace-conference batching (see docs/peace-conference.md).  The prologues are
+// copied verbatim from 1.17; each window extends past the relocated prologue
+// so the signature is unique in __TEXT even without the address hint.
+//
+//   vFunc_5: push rbp; mov rbp,rsp; push r15; push r14; ...   copy_len 6
+//   begin:   push rbp; mov rbp,rsp; sub rsp,0x10; ...         copy_len 8
+//   end:     push rbp; mov rbp,rsp; push rbx; sub rsp,0x18    copy_len 5
+static const unsigned char sig_peace_vfunc5[] = {
+    0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
+    0x53,0x48,0x81,0xec,0xc8,0x00,0x00,0x00,0x49,0x89,0xf7,0x49,
+    0x89,0xfc,0x81,0xfa,0x07,0x31,0x00,0x00};
+static const unsigned char sig_theatre_begin[] = {
+    0x55,0x48,0x89,0xe5,0x48,0x83,0xec,0x10,0x48,0x8d,0x05,0xe2,
+    0x15,0xa9,0x02,0x80,0x38,0x00,0x74,0x54,0x80,0x3d,0xe1};
+static const unsigned char sig_theatre_end[] = {
+    0x55,0x48,0x89,0xe5,0x53,0x48,0x83,0xec,0x18,0x8b,0x15,0x21,
+    0xa5,0x9c,0x02};
 // clang-format on
 
 // ---------------------------------------------------------------------------
@@ -170,6 +188,20 @@ static site_desc g_table[SITE_COUNT] = {
         SITE_GROUP_NONE, 0x102a16e33, sig_worker_inc, NULL,
         sizeof sig_worker_inc, 5, 0, 0, 0, 0, NULL,
         patch_worker_inc, sizeof patch_worker_inc},
+    // Peace batching: all three hooks are required together (one could not
+    // defer without the other two), so they form an all-or-nothing group.
+    [SITE_PEACE_VFUNC5] = {
+        "PEACE_VFUNC5", SITE_LAYER_PEACE, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_PEACE, 0x101248200, sig_peace_vfunc5, NULL,
+        sizeof sig_peace_vfunc5, 0, 0, 0, 6, 1, NULL, NULL, 0},
+    [SITE_THEATRE_BEGIN] = {
+        "THEATRE_BEGIN", SITE_LAYER_PEACE, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_PEACE, 0x100a674b0, sig_theatre_begin, NULL,
+        sizeof sig_theatre_begin, 0, 0, 0, 8, 1, NULL, NULL, 0},
+    [SITE_THEATRE_END] = {
+        "THEATRE_END", SITE_LAYER_PEACE, SITE_KIND_NEAR_HOOK,
+        SITE_GROUP_PEACE, 0x100a67540, sig_theatre_end, NULL,
+        sizeof sig_theatre_end, 0, 0, 0, 5, 1, NULL, NULL, 0},
 };
 
 static site_resolution g_res[SITE_COUNT];
@@ -177,6 +209,7 @@ static site_override g_overrides[SITE_MAX_OVERRIDES];
 static int g_override_count;
 static int g_initialized;
 static int g_stream_group_off;
+static int g_peace_group_off;
 
 // ---------------------------------------------------------------------------
 // accessors
@@ -595,6 +628,8 @@ static void write_template(const char *path) {
         "#   crc32 adler32 deflateResetKeep inflateReset\n"
         "# byte patches:\n"
         "#   XCHG_STATE_1 XCHG_STATE_2 WORKER_DEC WORKER_INC\n"
+        "# peace batching (near-5 hooks, all three or none):\n"
+        "#   PEACE_VFUNC5 THEATRE_BEGIN THEATRE_END\n"
         "#\n"
         "# [inflateInit2_]\n"
         "# enabled = 1\n"
@@ -652,6 +687,8 @@ static int layer_env(int layer) {
         name = "HOI4_SHIM_ZLIB";
     else if (layer == SITE_LAYER_WORKER)
         name = "HOI4_SHIM_PATCH_WORKER";
+    else if (layer == SITE_LAYER_PEACE)
+        name = "HOI4_SHIM_PATCH_PEACE";
     const char *e = getenv(name);
     if (!e)
         return -1;
@@ -713,13 +750,15 @@ static void resolve_site(int id, site_override *ov, int enabled) {
     }
 }
 
-// A partial stream-state group would let native init meet zlib-ng process (or
-// the reverse), so one unresolved member disables the whole group.
-static void apply_group_rule(void) {
+// All-or-nothing groups.  A partial stream-state group would let native init
+// meet zlib-ng process (or the reverse), and the peace batching hooks are only
+// safe together (a scope hook without the begin/end pair would defer forever),
+// so one unresolved member disables the whole group.
+static void apply_one_group(int group, int *off_flag) {
     int ok = 1;
     int any_enabled = 0;
     for (int i = 0; i < SITE_COUNT; i++) {
-        if (g_table[i].group != SITE_GROUP_STREAM)
+        if (g_table[i].group != group)
             continue;
         site_status s = g_res[i].status;
         if (s != SITE_RES_DISABLED)
@@ -729,12 +768,17 @@ static void apply_group_rule(void) {
     }
     if (ok || !any_enabled)
         return;
-    g_stream_group_off = 1;
+    *off_flag = 1;
     for (int i = 0; i < SITE_COUNT; i++) {
-        if (g_table[i].group == SITE_GROUP_STREAM &&
+        if (g_table[i].group == group &&
             (g_res[i].status == SITE_RES_HINT || g_res[i].status == SITE_RES_SCAN))
             g_res[i].status = SITE_RES_GROUP_OFF;
     }
+}
+
+static void apply_group_rule(void) {
+    apply_one_group(SITE_GROUP_STREAM, &g_stream_group_off);
+    apply_one_group(SITE_GROUP_PEACE, &g_peace_group_off);
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +839,9 @@ static void log_resolution(void) {
     if (g_stream_group_off)
         hoi4_log(HOI4_LOG_WARN,
                  "sites: stream group off (one member unresolved)\n");
+    if (g_peace_group_off)
+        hoi4_log(HOI4_LOG_WARN,
+                 "sites: peace group off (one member unresolved)\n");
     hoi4_log(HOI4_LOG_INFO,
              "sites: %d sites hint=%d scan=%d miss=%d disabled=%d group_off=%d\n",
              SITE_COUNT, hint, scan, miss, disabled, group_off);

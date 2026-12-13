@@ -433,6 +433,86 @@ int hoi4_shim_patch_text_seq(void *target, const unsigned char *expect,
                : -4;
 }
 
+// ---------------------------------------------------------------------------
+// generic near-5 hook install for non-zlib layers (peace.c)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    int state; // 0 = untouched, 1 = installed
+    void *target;
+    void *trampoline;
+    unsigned char saved[5];
+} generic_hook;
+
+static generic_hook g_generic[SITE_COUNT];
+
+int hoi4_shim_install_site_hook(int id, void **trampoline) {
+    if (trampoline)
+        *trampoline = NULL;
+    if (id < 0 || id >= SITE_COUNT)
+        return -1;
+    const site_desc *d = hoi4_shim_site(id);
+    const site_resolution *res = hoi4_shim_site_resolution(id);
+    if (!d || !res || !d->thunk || !hoi4_shim_site_is_resolved(id))
+        return -1;
+    if (d->kind != SITE_KIND_NEAR_HOOK || d->window_len < 5 || d->copy_len < 5)
+        return -1;
+    void *target = res->target;
+    if (!target || !hoi4_shim_sig_match(target, d->sig, d->mask, d->window_len))
+        return -1;
+
+    generic_hook *h = &g_generic[id];
+    if (h->state == 1)
+        return -2;
+
+    void *tramp = NULL;
+    if (d->need_trampoline) {
+        tramp = make_trampoline(target, d->copy_len);
+        if (!tramp)
+            return -3;
+    }
+
+    intptr_t rel = (intptr_t)d->thunk - ((intptr_t)target + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        if (tramp)
+            munmap(tramp, (size_t)getpagesize());
+        return -3;
+    }
+    unsigned char code[5];
+    code[0] = 0xE9;
+    int32_t rel32 = (int32_t)rel;
+    memcpy(code + 1, &rel32, 4);
+
+    memcpy(h->saved, target, 5);
+    int r = patch_bytes(target, code, 5);
+    if (r != 0) {
+        if (tramp)
+            munmap(tramp, (size_t)getpagesize());
+        return r;
+    }
+    h->target = target;
+    h->trampoline = tramp;
+    h->state = 1;
+    if (trampoline)
+        *trampoline = tramp;
+    return 0;
+}
+
+void hoi4_shim_remove_site_hook(int id) {
+    if (id < 0 || id >= SITE_COUNT)
+        return;
+    generic_hook *h = &g_generic[id];
+    if (h->state != 1 || !h->target)
+        return;
+    if (patch_bytes(h->target, h->saved, 5) != 0) {
+        hoi4_log(HOI4_LOG_ERROR, "hook: %s: rollback failed",
+                 hoi4_shim_site(id)->name);
+        return;
+    }
+    h->state = 0;
+    h->target = NULL;
+}
+
 // Install one hook.  Returns 0 on success, negative on failure.
 static int install_hook(int id, void *target, const unsigned char *expect,
                         const unsigned char *mask, size_t expect_len,
