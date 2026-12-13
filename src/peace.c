@@ -190,6 +190,91 @@ static void rollback(int upto) {
     clear_reals();
 }
 
+// ---------------------------------------------------------------------------
+// rel32 mode: one caller anchor, two decoded callees
+//
+// The 0x20-byte window below is the only caller in __TEXT that calls the
+// theatre begin and end bundle back to back:
+//   +0x00  call begin   (E8 rel32)
+//   +0x0c  call other   (E8 rel32, not decoded)
+//   +0x11  call end     (E8 rel32)
+// Decoding from the anchor replaces the two separate AOB scans for the
+// callees.  If the anchor is missing or the decoded targets do not match the
+// callee signatures, the normal AOB resolution is kept as the fallback.
+// ---------------------------------------------------------------------------
+
+enum {
+    PEACE_REL32_SIG_LEN = 0x20,
+    PEACE_REL32_BEGIN_OFF = 0x00,
+    PEACE_REL32_END_OFF = 0x11
+};
+
+// clang-format off
+static const unsigned char sig_peace_bundle_caller[PEACE_REL32_SIG_LEN] = {
+    0xe8,0x84,0x21,0x90,0xff,0x49,0x8b,0xbe,0xc0,0x00,0x00,0x00,0xe8,0x78,0x24,0x01,
+    0x00,0xe8,0x03,0x22,0x90,0xff,0x45,0x84,0xe4,0x0f,0x85,0xaf,0xfd,0xff,0xff,0x48};
+static const unsigned char mask_peace_bundle_caller[PEACE_REL32_SIG_LEN] = {
+    0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,0x00,
+    0x00,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff};
+// clang-format on
+
+static int try_rel32_resolve(void) {
+    uintptr_t caller_vmaddr = 0;
+    void *caller = NULL;
+    size_t n = hoi4_shim_scan_main_text(
+        sig_peace_bundle_caller, mask_peace_bundle_caller, PEACE_REL32_SIG_LEN,
+        &caller_vmaddr, &caller);
+    if (n != 1 || !caller)
+        return 0;
+
+    const unsigned char *p = (const unsigned char *)caller;
+    uintptr_t begin = 0, end = 0;
+    if (!hoi4_shim_decode_call_rel32(p + PEACE_REL32_BEGIN_OFF, &begin) ||
+        !hoi4_shim_decode_call_rel32(p + PEACE_REL32_END_OFF, &end))
+        return 0;
+
+    const site_desc *db = hoi4_shim_site(SITE_THEATRE_BEGIN);
+    const site_desc *de = hoi4_shim_site(SITE_THEATRE_END);
+    if (!db || !de ||
+        !hoi4_shim_sig_match((const void *)begin, db->sig, db->mask,
+                             db->window_len) ||
+        !hoi4_shim_sig_match((const void *)end, de->sig, de->mask,
+                             de->window_len))
+        return 0;
+
+    hoi4_shim_sites_force_resolve(SITE_THEATRE_BEGIN, (void *)begin);
+    hoi4_shim_sites_force_resolve(SITE_THEATRE_END, (void *)end);
+    hoi4_log(HOI4_LOG_INFO,
+             "peace: rel32 caller 0x%lx -> begin 0x%lx end 0x%lx",
+             (unsigned long)caller_vmaddr, (unsigned long)begin,
+             (unsigned long)end);
+    return 1;
+}
+
+// Offline test helper: run the same anchor/decoder over a mapped game text
+// segment (buffer offset == vmaddr - text_vmaddr) and return the decoded
+// unslid addresses.
+int hoi4_shim_test_peace_rel32(const unsigned char *text, size_t len,
+                               uintptr_t text_vmaddr, uintptr_t *begin,
+                               uintptr_t *end) {
+    if (!text || !begin || !end)
+        return 0;
+    uintptr_t off = 0;
+    size_t n = hoi4_shim_scan_masked(text, len, sig_peace_bundle_caller,
+                                     mask_peace_bundle_caller,
+                                     PEACE_REL32_SIG_LEN, &off);
+    if (n != 1)
+        return 0;
+    const unsigned char *p = text + off;
+    uintptr_t b = 0, e = 0;
+    if (!hoi4_shim_decode_call_rel32(p + PEACE_REL32_BEGIN_OFF, &b) ||
+        !hoi4_shim_decode_call_rel32(p + PEACE_REL32_END_OFF, &e))
+        return 0;
+    *begin = text_vmaddr + (uintptr_t)(b - (uintptr_t)text);
+    *end = text_vmaddr + (uintptr_t)(e - (uintptr_t)text);
+    return 1;
+}
+
 static void install_peace(void) {
     int group_ok = 1;
     for (int i = 0; i < PEACE_SITE_COUNT; i++) {
@@ -241,6 +326,11 @@ __attribute__((constructor)) static void peace_init(void) {
     hoi4_shim_sites_init();
     if (!g_peace_enabled)
         return;
+    if ((e = getenv("HOI4_SHIM_PEACE_REL32")) && atoi(e) != 0) {
+        if (!try_rel32_resolve())
+            hoi4_log(HOI4_LOG_WARN,
+                     "peace: rel32 caller not found, keeping AOB resolution");
+    }
     install_peace();
 }
 

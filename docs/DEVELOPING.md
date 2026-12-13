@@ -91,6 +91,29 @@ Resolution (`resolve_site`):
 `hoi4_shim_scan_masked` anchors on the first exact byte and uses `memchr`, so
 the common case is a fast pass over the text segment.
 
+### Versioned `sites.ini`
+
+`hoi4_shim_sites_init()` reads the main executable's `LC_UUID` through
+`_NSGetMachExecuteHeader()` (`_dyld_get_image_header(0)` is the inserted dylib
+under Rosetta) and compares it with the top-level `uuid = ...` line in
+`sites.ini`:
+
+* **match** - hints (and configured `vmaddr` overrides) are tried first, as
+  before.
+* **mismatch** - the game updated: every hint and `vmaddr` override is ignored,
+  `__TEXT` is fully scanned, and each site still needs exactly one masked
+  match.  Ambiguity leaves the site unresolved and an all-or-nothing group with
+  an unresolved member goes `group_off`.
+* After a mismatch the file is rewritten atomically (temp file + `fsync` +
+  `rename`, previous content in `sites.ini.bak`) with the new uuid and the
+  scanned addresses.  The merge keeps comments, unknown keys, `enabled` flags
+  and manual `vmaddr` lines; only `vmaddr = ... # auto` lines are regenerated.
+  A read-only home or a non-regular `HOI4_SHIM_SITES_INI` (e.g. `/dev/null`)
+  only logs a warning: the in-memory resolution is still applied.
+* `HOI4_SHIM_FORCE_RESCAN=1` forces the rescan and `HOI4_SHIM_NO_HINTS=1`
+  disables hint use without rewriting.  `sites.ini` is only rewritten when at
+  least one site resolved, so a non-game process never clobbers it.
+
 ## Adding a site
 
 1. Add an id to `enum site_id` in `src/sites.h`.  **Do not reorder the zlib
@@ -199,6 +222,14 @@ without re-testing under Rosetta.
   windows (whole instructions) and a jump write/rollback on prologue stubs.
   With a game binary (argv or `HOI4_SHIM_TEST_GAME`) it also verifies the
   embedded signature windows against the file.
+* `test_render` - the limiter core with a fake clock, including an input stamp
+  from the same source the `sendEvent:` swizzle uses.
+* `test_swizzle` - an ObjC dummy class: `method_exchangeImplementations` runs
+  the replacement, the replacement reaches the original exactly once, and
+  unswizzling restores the method.
+* `test_sites` also covers uuid parsing/compare, the rescan decision, the
+  sites.ini merge (enabled flags and manual overrides) and the atomic rewrite
+  in a temporary directory.
 
 `make test` also runs `test_prog` once more in a throwaway `HOME` with
 `HOI4_SHIM_LOG_LEVEL=debug` and checks that the log file and `last-run.txt`

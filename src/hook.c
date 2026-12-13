@@ -76,6 +76,8 @@ typedef struct {
 } zhook;
 
 static zhook g_hooks[SITE_COUNT];
+// One hook slot for a target derived from a resolved site (no table entry).
+static zhook g_raw_hook;
 
 // Native entry points reached through the trampolines (untracked streams).
 static fn_inflate native_inflate;
@@ -638,6 +640,55 @@ int hoi4_shim_install_site_hook(int id, void **trampoline) {
 }
 
 void hoi4_shim_remove_site_hook(int id) { hoi4_shim_near_hook_uninstall(id); }
+
+int hoi4_shim_near_hook_install_raw(void *target, const unsigned char *expect,
+                                    const unsigned char *mask,
+                                    size_t expect_len, size_t copy_len,
+                                    void *thunk, void **trampoline) {
+    zhook *h = &g_raw_hook;
+    if (trampoline)
+        *trampoline = NULL;
+    if (!target || !expect || !thunk || expect_len < 5 || copy_len < 5 ||
+        copy_len > expect_len)
+        return -1;
+    if (!hoi4_shim_sig_match(target, expect, mask, expect_len))
+        return -1;
+    if (h->state == 1)
+        return -2;
+
+    void *tramp = make_trampoline(target, copy_len);
+    if (!tramp)
+        return -3;
+    intptr_t rel = (intptr_t)thunk - ((intptr_t)target + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        munmap(tramp, (size_t)getpagesize());
+        return -3;
+    }
+    unsigned char code[5];
+    code[0] = 0xE9;
+    int32_t rel32 = (int32_t)rel;
+    memcpy(code + 1, &rel32, 4);
+
+    memcpy(h->saved, target, 5);
+    int r = patch_bytes(target, code, 5);
+    if (r != 0) {
+        munmap(tramp, (size_t)getpagesize());
+        return r;
+    }
+    h->target = target;
+    h->trampoline = tramp;
+    h->state = 1;
+    if (trampoline)
+        *trampoline = tramp;
+    return 0;
+}
+
+int hoi4_shim_near_hook_uninstall_raw(void) {
+    if (g_raw_hook.state != 1 || !g_raw_hook.target)
+        return -1;
+    unhook(&g_raw_hook);
+    return 0;
+}
 
 // ---------------------------------------------------------------------------
 // lifecycle

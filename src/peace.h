@@ -8,9 +8,17 @@
 #ifndef HOI4_SHIM_PEACE_H
 #define HOI4_SHIM_PEACE_H
 
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 // Append this layer's counters to the end-of-run summary.
 void hoi4_shim_report_peace(FILE *f);
+
+// Offline test helper (exported): decode the theatre begin/end targets from
+// the known caller anchor inside a mapped game text segment.
+int hoi4_shim_test_peace_rel32(const unsigned char *text, size_t len,
+                               uintptr_t text_vmaddr, uintptr_t *begin,
+                               uintptr_t *end);
 
 #endif // HOI4_SHIM_PEACE_H

@@ -9,6 +9,7 @@
 #include "report.h"
 #include "sites.h"
 
+#include <objc/runtime.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -100,6 +101,8 @@ static _Atomic uint64_t g_quiet_skip;
 static _Atomic uint64_t g_full_draw;
 static _Atomic uint64_t g_tick_calls;
 static _Atomic uint64_t g_input_events;
+static _Atomic uint64_t g_tick_stamps;
+static _Atomic int g_swizzle_ok;
 
 static const int g_ids[] = {SITE_RENDER_FRAME, SITE_TICK_HOURLY, SITE_INPUT_MOUSE,
                             SITE_INPUT_KEY};
@@ -112,6 +115,17 @@ static tramp6 g_render_tramp;
 static tramp6 g_tick_tramp;
 static tramp6 g_input_mouse_tramp;
 static tramp6 g_input_key_tramp;
+static tramp6 g_worker_tramp;
+static int g_worker_hooked;
+
+// CTaskThread::Run starts 0x83 bytes before the WORKER_INC patch window
+// (0x102a16db0 vs 0x102a16e33), so the entry is derived from the already
+// resolved site instead of a new signature.  The copied prologue is 15 bytes
+// of whole instructions; the offline test verifies both against the binary.
+enum { WORKER_ENTRY_DELTA = 0x83, WORKER_ENTRY_COPY = 15 };
+static const unsigned char worker_entry_prologue[WORKER_ENTRY_COPY] = {
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+    0x54, 0x53, 0x48, 0x83, 0xec, 0x10};
 
 // ---------------------------------------------------------------------------
 // thunks
@@ -170,28 +184,123 @@ static uint64_t thunk_render(void *a, void *b, void *c, void *d, void *e,
     [[clang::musttail]] return g_render_tramp(a, b, c, d, e, f);
 }
 
-static uint64_t thunk_tick(void *a, void *b, void *c, void *d, void *e,
-                           void *f) {
+static void stamp_tick(void) {
     atomic_store_explicit(&g_last_tick_ns, hoi4_shim_now_ns(),
                           memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_tick_stamps, 1, memory_order_relaxed);
+}
+
+static void stamp_input(void) {
+    atomic_store_explicit(&g_last_input_ns, hoi4_shim_now_ns(),
+                          memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+}
+
+static uint64_t thunk_tick(void *a, void *b, void *c, void *d, void *e,
+                           void *f) {
+    stamp_tick();
     atomic_fetch_add_explicit(&g_tick_calls, 1, memory_order_relaxed);
     [[clang::musttail]] return g_tick_tramp(a, b, c, d, e, f);
 }
 
+// CTaskThread::Run entry: derived from WORKER_INC, not a separate signature.
+static uint64_t thunk_worker_run(void *a, void *b, void *c, void *d, void *e,
+                                 void *f) {
+    stamp_tick();
+    [[clang::musttail]] return g_worker_tramp(a, b, c, d, e, f);
+}
+
 static uint64_t thunk_input_mouse(void *a, void *b, void *c, void *d, void *e,
                                   void *f) {
-    atomic_store_explicit(&g_last_input_ns, hoi4_shim_now_ns(),
-                          memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    stamp_input();
     [[clang::musttail]] return g_input_mouse_tramp(a, b, c, d, e, f);
 }
 
 static uint64_t thunk_input_key(void *a, void *b, void *c, void *d, void *e,
                                 void *f) {
-    atomic_store_explicit(&g_last_input_ns, hoi4_shim_now_ns(),
-                          memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    stamp_input();
     [[clang::musttail]] return g_input_key_tramp(a, b, c, d, e, f);
+}
+
+// ---------------------------------------------------------------------------
+// objc swizzle: -[NSApplication sendEvent:] is the single funnel for mouse
+// move/click/scroll/key events.  A direct IMP call avoids objc_msgSend and the
+// saved implementation is restored by hoi4_shim_render_rollback().
+// ---------------------------------------------------------------------------
+
+static void (*g_orig_send_event)(id, SEL, id);
+
+static void send_event_replacement(id self, SEL _cmd, id event) {
+    stamp_input();
+    if (g_orig_send_event)
+        g_orig_send_event(self, _cmd, event);
+}
+
+static SEL swizzle_alias_sel(void) {
+    return sel_registerName("hoi4_shim_swizzled_event:");
+}
+
+int hoi4_shim_swizzle_exchange(void *cls, const char *sel_name,
+                               void *replacement, void **original) {
+    if (!cls || !sel_name || !replacement)
+        return -1;
+    Class c = (Class)cls;
+    SEL sel = sel_registerName(sel_name);
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m)
+        return -1;
+
+    IMP orig = method_getImplementation(m);
+    SEL alias = swizzle_alias_sel();
+    Method am = class_getInstanceMethod(c, alias);
+    if (!am) {
+        if (!class_addMethod(c, alias, (IMP)replacement,
+                             method_getTypeEncoding(m)))
+            return -2;
+        am = class_getInstanceMethod(c, alias);
+    }
+    if (!am)
+        return -2;
+    if (method_getImplementation(m) == (IMP)replacement)
+        return -3; // already swizzled
+
+    method_exchangeImplementations(m, am);
+    if (original)
+        *original = (void *)orig;
+    return 0;
+}
+
+int hoi4_shim_swizzle_restore(void *cls, const char *sel_name) {
+    if (!cls || !sel_name)
+        return -1;
+    Class c = (Class)cls;
+    Method m = class_getInstanceMethod(c, sel_registerName(sel_name));
+    Method am = class_getInstanceMethod(c, swizzle_alias_sel());
+    if (!m || !am)
+        return -1;
+    method_exchangeImplementations(m, am);
+    return 0;
+}
+
+static int install_send_event_swizzle(void) {
+    void *cls = (void *)objc_getClass("NSApplication");
+    if (!cls) {
+        hoi4_log(HOI4_LOG_WARN,
+                 "render: NSApplication not loaded, SDL input hooks stay");
+        return -1;
+    }
+    int r = hoi4_shim_swizzle_exchange(cls, "sendEvent:",
+                                      (void *)send_event_replacement,
+                                      (void **)&g_orig_send_event);
+    if (r != 0) {
+        hoi4_log(HOI4_LOG_WARN,
+                 "render: sendEvent: swizzle failed (%d), SDL input hooks stay",
+                 r);
+        return -1;
+    }
+    atomic_store(&g_swizzle_ok, 1);
+    hoi4_log(HOI4_LOG_INFO, "render: swizzled -[NSApplication sendEvent:]");
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +343,42 @@ static int install_one(int idx, void *thunk, tramp6 *slot) {
     return 0;
 }
 
+// Hook the worker-loop entry derived from the resolved WORKER_INC site.  The
+// hourly tick hook stays installed as the fallback; this just adds a second,
+// cheaper activity anchor that does not need its own signature.
+static int install_worker_entry(void) {
+    const site_resolution *res = hoi4_shim_site_resolution(SITE_WORKER_INC);
+    if (!res || !res->target || res->vmaddr < WORKER_ENTRY_DELTA) {
+        hoi4_log(HOI4_LOG_DEBUG,
+                 "render: WORKER_INC unresolved, keeping hourly tick only");
+        return -1;
+    }
+    if (!hoi4_shim_unslid_in_main_image(res->vmaddr - WORKER_ENTRY_DELTA,
+                                       WORKER_ENTRY_COPY)) {
+        hoi4_log(HOI4_LOG_WARN,
+                 "render: worker entry outside the main image, keeping hourly");
+        return -1;
+    }
+    unsigned char *entry =
+        (unsigned char *)res->target - WORKER_ENTRY_DELTA;
+    if (memcmp(entry, worker_entry_prologue, WORKER_ENTRY_COPY) != 0) {
+        hoi4_log(HOI4_LOG_WARN,
+                 "render: worker entry prologue mismatch, keeping hourly tick");
+        return -1;
+    }
+    int r = hoi4_shim_near_hook_install_raw(
+        entry, worker_entry_prologue, NULL, WORKER_ENTRY_COPY,
+        WORKER_ENTRY_COPY, (void *)thunk_worker_run, (void **)&g_worker_tramp);
+    if (r != 0) {
+        hoi4_log(HOI4_LOG_WARN,
+                 "render: worker entry hook failed (%d), keeping hourly tick",
+                 r);
+        return -1;
+    }
+    g_worker_hooked = 1;
+    return 0;
+}
+
 void hoi4_shim_render_rollback(void) {
     for (int i = SITE_N - 1; i >= 0; i--) {
         if (!g_installed[i])
@@ -241,10 +386,22 @@ void hoi4_shim_render_rollback(void) {
         hoi4_shim_near_hook_uninstall(g_ids[i]);
         g_installed[i] = 0;
     }
+    if (g_worker_hooked) {
+        hoi4_shim_near_hook_uninstall_raw();
+        g_worker_hooked = 0;
+    }
+    if (atomic_load(&g_swizzle_ok)) {
+        void *cls = (void *)objc_getClass("NSApplication");
+        if (cls)
+            hoi4_shim_swizzle_restore(cls, "sendEvent:");
+        g_orig_send_event = NULL;
+        atomic_store(&g_swizzle_ok, 0);
+    }
     g_render_tramp = NULL;
     g_tick_tramp = NULL;
     g_input_mouse_tramp = NULL;
     g_input_key_tramp = NULL;
+    g_worker_tramp = NULL;
 }
 
 __attribute__((constructor)) static void render_init(void) {
@@ -277,13 +434,19 @@ __attribute__((constructor)) static void render_init(void) {
     int ok = 0;
     ok += install_one(0, (void *)thunk_render, &g_render_tramp) == 0;
     ok += install_one(1, (void *)thunk_tick, &g_tick_tramp) == 0;
-    ok += install_one(2, (void *)thunk_input_mouse, &g_input_mouse_tramp) == 0;
-    ok += install_one(3, (void *)thunk_input_key, &g_input_key_tramp) == 0;
+    // sendEvent: covers every input event; the SDL hooks are only the fallback
+    // when the class/selector is absent.
+    if (install_send_event_swizzle() != 0) {
+        ok += install_one(2, (void *)thunk_input_mouse, &g_input_mouse_tramp) == 0;
+        ok += install_one(3, (void *)thunk_input_key, &g_input_key_tramp) == 0;
+    }
+    install_worker_entry();
 
     hoi4_log(HOI4_LOG_INFO,
-             "render: %d/%d hooks installed (active<=%u ms cap=%u fps, "
-             "input<=%u ms boost, quiet=%d/%u ms cap=%u fps)",
-             ok, SITE_N, g_policy.tick_active_ms, g_policy.fps_active,
+             "render: %d/%d hooks installed, swizzle=%d worker=%d (active<=%u "
+             "ms cap=%u fps, input<=%u ms boost, quiet=%d/%u ms cap=%u fps)",
+             ok, SITE_N, atomic_load(&g_swizzle_ok), g_worker_hooked,
+             g_policy.tick_active_ms, g_policy.fps_active,
              g_policy.input_boost_ms, g_policy.quiet_enabled,
              g_policy.quiet_ms, g_policy.fps_quiet);
 }
@@ -293,7 +456,7 @@ __attribute__((destructor)) static void render_fini(void) {
         fprintf(stderr,
                 "[hoi4-shim] render: drawn=%llu skipped=%llu boost=%llu "
                 "active=%llu/%llu quiet=%llu/%llu full=%llu ticks=%llu "
-                "input=%llu\n",
+                "input=%llu tick_stamps=%llu swizzle=%d\n",
                 (unsigned long long)g_drawn, (unsigned long long)g_skipped,
                 (unsigned long long)g_boost, (unsigned long long)g_active_draw,
                 (unsigned long long)g_active_skip,
@@ -301,7 +464,9 @@ __attribute__((destructor)) static void render_fini(void) {
                 (unsigned long long)g_quiet_skip,
                 (unsigned long long)g_full_draw,
                 (unsigned long long)g_tick_calls,
-                (unsigned long long)g_input_events);
+                (unsigned long long)g_input_events,
+                (unsigned long long)g_tick_stamps,
+                atomic_load(&g_swizzle_ok));
     }
     if (g_rollback_at_exit)
         hoi4_shim_render_rollback();
@@ -310,13 +475,15 @@ __attribute__((destructor)) static void render_fini(void) {
 void hoi4_shim_report_render(FILE *f) {
     fprintf(f,
             "render:  drawn=%llu skipped=%llu boost=%llu active=%llu/%llu "
-            "quiet=%llu/%llu full=%llu ticks=%llu input=%llu\n",
+            "quiet=%llu/%llu full=%llu ticks=%llu input=%llu tick_stamps=%llu "
+            "swizzle=%d\n",
             (unsigned long long)g_drawn, (unsigned long long)g_skipped,
             (unsigned long long)g_boost, (unsigned long long)g_active_draw,
             (unsigned long long)g_active_skip, (unsigned long long)g_quiet_draw,
             (unsigned long long)g_quiet_skip, (unsigned long long)g_full_draw,
             (unsigned long long)g_tick_calls,
-            (unsigned long long)g_input_events);
+            (unsigned long long)g_input_events,
+            (unsigned long long)g_tick_stamps, atomic_load(&g_swizzle_ok));
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +494,14 @@ void hoi4_shim_report_render(FILE *f) {
 // hoi4_shim_test_hook().
 void hoi4_shim_test_render_bind(void) {
     g_render_tramp = (tramp6)hoi4_shim_near_hook_original(SITE_RENDER_FRAME);
+}
+
+// Drive the same input stamp the sendEvent: swizzle uses, so the limiter can
+// be checked against the new input source without AppKit.
+void hoi4_shim_test_input_stamp(void) { stamp_input(); }
+
+uint64_t hoi4_shim_test_last_input_ns(void) {
+    return atomic_load_explicit(&g_last_input_ns, memory_order_relaxed);
 }
 
 // mode 0: fresh clock (draw), 1: active and just drew (skip),

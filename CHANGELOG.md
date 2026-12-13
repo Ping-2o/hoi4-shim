@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+Update resilience.
+
+* `sites.ini` is versioned by the main executable's `LC_UUID`.  On a mismatch
+  every hint/override is ignored, `__TEXT` is rescanned (unique match per
+  site), and the file is atomically rewritten with a `.bak`, preserving
+  `enabled` flags and manual vmaddr overrides.  `HOI4_SHIM_FORCE_RESCAN=1`
+  forces it; `HOI4_SHIM_NO_HINTS=1` disables hints.  A failed rewrite is only
+  a warning: the in-memory resolution still applies.
+* Input detection now swizzles `-[NSApplication sendEvent:]` (objc runtime);
+  the SDL Cocoa mouse/key hooks remain the fallback.
+* The render throttle also stamps tick activity from `CTaskThread::Run`,
+  derived from the already-resolved `WORKER_INC` site (no new signature).
+* `HOI4_SHIM_PEACE_REL32=1` resolves the peace begin/end targets by decoding
+  `call rel32` from a caller anchor, with the AOB resolution as fallback.
+
 Productionization.
 
 * Merged the peace-conference and render-throttle branches: the shared site

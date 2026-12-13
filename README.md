@@ -133,12 +133,15 @@ group is skipped so a native stream can never meet zlib-ng state.
 | `HOI4_SHIM_PATCH_XCHG=0` | `1` | Disable the xchg patches |
 | `HOI4_SHIM_PATCH_WORKER=0` | `1` | Disable the worker ref-transfer patches |
 | `HOI4_SHIM_PATCH_PEACE=1` | `0` | Enable peace-conference batching (needs the replay test) |
+| `HOI4_SHIM_PEACE_REL32=1` | off | Resolve peace begin/end by decoding calls from a caller anchor |
 | `HOI4_SHIM_PATCH_RENDER=1` | `0` | Enable the render throttle (no clean A/B yet) |
 | `HOI4_SHIM_RENDER_FPS` | `30` | Render cap while the simulation runs |
 | `HOI4_SHIM_RENDER_QUIET=1` | off | Drop to 15 FPS after 2 s idle when paused |
 | `HOI4_SHIM_RENDER_STATS=1` | off | Render-throttle counters |
 | `HOI4_SHIM_MIMALLOC=0` | `1` | Do not install the mimalloc zone |
 | `HOI4_SHIM_SITES_INI=PATH` | user config | Use another sites.ini |
+| `HOI4_SHIM_FORCE_RESCAN=1` | off | Ignore hints/overrides and rescan `__TEXT` |
+| `HOI4_SHIM_NO_HINTS=1` | off | Never use a hint; always scan |
 | `HOI4_SHIM_LOG_LEVEL=...` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `HOI4_SHIM_LOG=PATH` | `~/Library/Logs/hoi4-shim.log` | Log file; `0` disables it |
 | `HOI4_SHIM_STATS=1` | off | Print the run summary at exit |

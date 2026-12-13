@@ -301,6 +301,11 @@ Knobs and integration:
 
 * `HOI4_SHIM_PATCH_PEACE=0|1` (default `0` until the replay test passes),
   `HOI4_SHIM_PEACE_STATS=1` for the counters.
+* `HOI4_SHIM_PEACE_REL32=1` resolves begin/end by decoding `call rel32` from a
+  known caller anchor instead of the two callee scans.  The anchor is a unique
+  0x20-byte masked window; at `+0x00` it calls begin and at `+0x11` it calls
+  end (`target = next_rip + rel32`).  The decoded addresses must still match
+  the callee signatures, otherwise the normal AOB resolution is kept.
 * Site ids `SITE_PEACE_VFUNC5`, `SITE_THEATRE_BEGIN`, `SITE_THEATRE_END` in
   `src/sites.h`, rows in `src/sites.c` (`SITE_LAYER_PEACE`,
   `SITE_KIND_NEAR_HOOK`, group `SITE_GROUP_PEACE`), thunks in `src/peace.c`

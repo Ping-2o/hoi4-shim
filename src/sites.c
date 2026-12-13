@@ -10,17 +10,21 @@
 #include "log.h"
 #include "report.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <crt_externs.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/vm_prot.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 // ---------------------------------------------------------------------------
@@ -280,6 +284,22 @@ static int g_initialized;
 static int g_stream_group_off;
 static int g_peace_group_off;
 
+// sites.ini is kept in memory so a rescan can merge the rewrite with the
+// user's own lines instead of replacing the file.
+#define CONFIG_MAX 65536
+static char g_config_text[CONFIG_MAX];
+static char g_config_path[1024];
+static int g_config_have_path;
+static int g_config_regular;
+
+static char g_stored_uuid[40];
+static int g_force_scan;
+
+static unsigned g_tel_uuid_match;
+static unsigned g_tel_uuid_mismatch;
+static unsigned g_tel_rescanned;
+static unsigned g_tel_ini_rewritten;
+
 // ---------------------------------------------------------------------------
 // accessors
 // ---------------------------------------------------------------------------
@@ -368,6 +388,15 @@ size_t hoi4_shim_scan_masked(const unsigned char *base, size_t len,
         pos = off + 1;
     }
     return count;
+}
+
+int hoi4_shim_decode_call_rel32(const unsigned char *call, uintptr_t *target) {
+    if (!call || !target || call[0] != 0xE8)
+        return 0;
+    int32_t rel;
+    memcpy(&rel, call + 1, sizeof rel);
+    *target = (uintptr_t)((intptr_t)call + 5 + rel);
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +517,40 @@ static int exec_text_range(uintptr_t *base, size_t *len) {
         p += lc->cmdsize;
     }
     return 0;
+}
+
+size_t hoi4_shim_scan_main_text(const unsigned char *sig,
+                                const unsigned char *mask, size_t sig_len,
+                                uintptr_t *vmaddr, void **target) {
+    uintptr_t base = 0;
+    size_t len = 0;
+    if (vmaddr)
+        *vmaddr = 0;
+    if (target)
+        *target = NULL;
+    if (!exec_text_range(&base, &len))
+        return 0;
+    uintptr_t off = 0;
+    size_t n = hoi4_shim_scan_masked((const unsigned char *)base, len, sig, mask,
+                                     sig_len, &off);
+    if (n == 1) {
+        intptr_t slide = main_slide();
+        if (target)
+            *target = (void *)(base + off);
+        if (vmaddr)
+            *vmaddr = (uintptr_t)((intptr_t)(base + off) - slide);
+    }
+    return n;
+}
+
+void hoi4_shim_sites_force_resolve(int id, void *target) {
+    if (id < 0 || id >= SITE_COUNT || !target)
+        return;
+    intptr_t slide = main_slide();
+    g_res[id].status = SITE_RES_SCAN;
+    g_res[id].target = target;
+    g_res[id].vmaddr = (uintptr_t)((intptr_t)target - slide);
+    g_res[id].matches = 1;
 }
 
 static int image_uuid(unsigned char out[16]) {
@@ -660,6 +723,334 @@ int hoi4_shim_parse_sites_ini(const char *text, site_override *out, int max) {
     return count;
 }
 
+// ---------------------------------------------------------------------------
+// LC_UUID versioning + atomic sites.ini rewrite
+// ---------------------------------------------------------------------------
+
+static int normalize_uuid(const char *s, char out[33]) {
+    if (!s)
+        return 0;
+    size_t n = 0;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '-' || isspace(c))
+            continue;
+        if (!isxdigit(c) || n >= 32)
+            return 0;
+        out[n++] = (char)tolower(c);
+    }
+    if (n != 32)
+        return 0;
+    out[32] = 0;
+    return 1;
+}
+
+int hoi4_shim_uuid_equal(const char *a, const char *b) {
+    char x[33], y[33];
+    return normalize_uuid(a, x) && normalize_uuid(b, y) && strcmp(x, y) == 0;
+}
+
+int hoi4_shim_parse_sites_ini_uuid(const char *text, char *out, size_t cap) {
+    if (!text || !out || cap == 0)
+        return -1;
+    out[0] = 0;
+    int in_section = 0;
+    const char *p = text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        char line[512];
+        if (n >= sizeof line)
+            n = sizeof line - 1;
+        memcpy(line, p, n);
+        line[n] = 0;
+        p = eol ? eol + 1 : p + strlen(p);
+
+        char *s = trim(line);
+        if (!*s || *s == '#' || *s == ';')
+            continue;
+        if (*s == '[') {
+            in_section = 1;
+            continue;
+        }
+        if (in_section)
+            continue;
+        char *eq = strchr(s, '=');
+        if (!eq)
+            continue;
+        *eq = 0;
+        if (strcasecmp(trim(s), "uuid") != 0)
+            continue;
+        char *val = trim(eq + 1);
+        if (!*val)
+            continue;
+        snprintf(out, cap, "%s", val);
+        return 1;
+    }
+    return 0;
+}
+
+int hoi4_shim_need_rescan(const char *stored_uuid, const char *image_uuid,
+                          int force, int no_hints) {
+    if (force || no_hints)
+        return 1;
+    if (!image_uuid || !*image_uuid || strcasecmp(image_uuid, "unknown") == 0)
+        return 0; // no LC_UUID: keep the old hint behaviour
+    return !(stored_uuid && *stored_uuid &&
+             hoi4_shim_uuid_equal(stored_uuid, image_uuid));
+}
+
+typedef struct {
+    char *p;
+    size_t left;
+    int failed;
+} outbuf;
+
+static void ob_printf(outbuf *o, const char *fmt, ...) {
+    if (o->failed || o->left == 0) {
+        o->failed = 1;
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(o->p, o->left, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= o->left) {
+        o->failed = 1;
+        return;
+    }
+    o->p += n;
+    o->left -= (size_t)n;
+}
+
+static int site_id_by_name(const char *name) {
+    for (int i = 0; i < SITE_COUNT; i++) {
+        if (strcmp(g_table[i].name, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static int resolved_lookup(const site_override *res, int n, const char *name,
+                           uintptr_t *out) {
+    for (int i = 0; i < n; i++) {
+        if (res[i].has_vmaddr && strcmp(res[i].name, name) == 0) {
+            *out = res[i].vmaddr;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    char name[64];
+    int id;
+    int had_vmaddr;
+} merge_section;
+
+static void merge_flush(outbuf *o, merge_section *s, const site_override *res,
+                        int n) {
+    if (s->id < 0 || s->had_vmaddr || !s->name[0])
+        return;
+    uintptr_t v = 0;
+    if (resolved_lookup(res, n, s->name, &v))
+        ob_printf(o, "vmaddr = 0x%lx # auto\n", (unsigned long)v);
+}
+
+int hoi4_shim_merge_sites_ini(const char *old_text, const char *uuid,
+                              const site_override *resolved, int resolved_count,
+                              char *out, size_t cap) {
+    if (!uuid || !out || cap == 0 || resolved_count < 0)
+        return -1;
+
+    outbuf o = {out, cap, 0};
+    ob_printf(&o,
+              "# hoi4-shim site table\n"
+              "#\n"
+              "# uuid identifies the game build; vmaddr lines marked '# auto'\n"
+              "# are regenerated after a game update.  A vmaddr without the\n"
+              "# marker is a manual override and is always kept.\n"
+              "uuid = %s\n\n",
+              uuid);
+
+    int seen[SITE_COUNT];
+    memset(seen, 0, sizeof seen);
+    merge_section cur;
+    memset(&cur, 0, sizeof cur);
+    cur.id = -1;
+
+    const char *p = old_text ? old_text : "";
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        char line[512];
+        if (n >= sizeof line)
+            n = sizeof line - 1;
+        memcpy(line, p, n);
+        line[n] = 0;
+        p = eol ? eol + 1 : p + strlen(p);
+
+        char work[512];
+        snprintf(work, sizeof work, "%s", line);
+        char *s = trim(work);
+
+        if (*s == '[') {
+            merge_flush(&o, &cur, resolved, resolved_count);
+            char *close = strchr(s, ']');
+            if (close)
+                *close = 0;
+            char *name = trim(s + 1);
+            memset(&cur, 0, sizeof cur);
+            cur.id = -1;
+            snprintf(cur.name, sizeof cur.name, "%s", name);
+            int id = site_id_by_name(name);
+            if (id >= 0 && !seen[id]) {
+                seen[id] = 1;
+                cur.id = id;
+            }
+            ob_printf(&o, "%s\n", line);
+            continue;
+        }
+
+        if (!cur.name[0]) {
+            // Top level: drop the old uuid line, keep everything else.
+            int is_uuid = 0;
+            if (*s && *s != '#' && *s != ';') {
+                char kv[512];
+                snprintf(kv, sizeof kv, "%s", s);
+                char *eq = strchr(kv, '=');
+                if (eq) {
+                    *eq = 0;
+                    is_uuid = strcasecmp(trim(kv), "uuid") == 0;
+                }
+            }
+            if (!is_uuid)
+                ob_printf(&o, "%s\n", line);
+            continue;
+        }
+
+        // Inside a section: an auto vmaddr is regenerated, a manual one kept.
+        if (*s && *s != '#' && *s != ';') {
+            char kv[512];
+            snprintf(kv, sizeof kv, "%s", s);
+            char *eq = strchr(kv, '=');
+            if (eq) {
+                *eq = 0;
+                char *key = trim(kv);
+                char *val = trim(eq + 1);
+                if (strcasecmp(key, "vmaddr") == 0) {
+                    char *hash = strchr(val, '#');
+                    if (hash) {
+                        char *mark = trim(hash + 1);
+                        if (strcasecmp(mark, "auto") == 0)
+                            continue; // stale auto address: regenerate
+                    }
+                    cur.had_vmaddr = 1;
+                }
+            }
+        }
+        ob_printf(&o, "%s\n", line);
+    }
+    merge_flush(&o, &cur, resolved, resolved_count);
+
+    for (int id = 0; id < SITE_COUNT; id++) {
+        if (seen[id])
+            continue;
+        uintptr_t v = 0;
+        if (!resolved_lookup(resolved, resolved_count, g_table[id].name, &v))
+            continue;
+        ob_printf(&o, "[%s]\nvmaddr = 0x%lx # auto\n\n", g_table[id].name,
+                  (unsigned long)v);
+    }
+
+    return o.failed ? -1 : 0;
+}
+
+static int write_full(int fd, const char *buf, size_t len) {
+    while (len) {
+        ssize_t w = write(fd, buf, len);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        buf += w;
+        len -= (size_t)w;
+    }
+    return 0;
+}
+
+static int write_file(const char *path, const char *buf, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    int r = write_full(fd, buf, len);
+    if (close(fd) != 0 && r == 0)
+        r = -1;
+    return r;
+}
+
+int hoi4_shim_rewrite_sites_ini(const char *path, const char *uuid,
+                               const site_override *resolved,
+                               int resolved_count) {
+    if (!path || !*path || !uuid)
+        return -1;
+
+    char old[CONFIG_MAX];
+    old[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        size_t n = fread(old, 1, sizeof old - 1, f);
+        fclose(f);
+        old[n] = 0;
+    }
+
+    char merged[CONFIG_MAX * 2];
+    if (hoi4_shim_merge_sites_ini(old, uuid, resolved, resolved_count, merged,
+                                 sizeof merged) != 0)
+        return -2;
+
+    if (old[0]) {
+        char bak[1200];
+        snprintf(bak, sizeof bak, "%s.bak", path);
+        // A failed backup must not stop the rewrite: the new file is still
+        // complete, and the caller only ever loses the previous copy.
+        (void)write_file(bak, old, strlen(old));
+    }
+
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -3;
+    if (write_full(fd, merged, strlen(merged)) != 0 || fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp);
+        return -4;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp);
+        return -5;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -6;
+    }
+    return 0;
+}
+
+void hoi4_shim_sites_telemetry(unsigned *uuid_match, unsigned *uuid_mismatch,
+                               unsigned *rescanned, unsigned *ini_rewritten) {
+    if (uuid_match)
+        *uuid_match = g_tel_uuid_match;
+    if (uuid_mismatch)
+        *uuid_mismatch = g_tel_uuid_mismatch;
+    if (rescanned)
+        *rescanned = g_tel_rescanned;
+    if (ini_rewritten)
+        *ini_rewritten = g_tel_ini_rewritten;
+}
+
 static void mkdir_parents(const char *path) {
     char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s", path);
@@ -684,6 +1075,11 @@ static void write_template(const char *path) {
         return;
     fputs(
         "# hoi4-shim site table overrides\n"
+        "#\n"
+        "# uuid identifies the game build.  On a mismatch every hint and\n"
+        "# vmaddr override is ignored, the sites are rescanned and this file is\n"
+        "# rewritten.  'enabled' and manual vmaddr lines are preserved; vmaddr\n"
+        "# lines marked '# auto' are regenerated.\n"
         "#\n"
         "# One section per site.  Unknown sites and keys are ignored.\n"
         "# Values here are defaults: HOI4_SHIM_ZLIB, HOI4_SHIM_PATCH_XCHG and\n"
@@ -712,29 +1108,45 @@ static void write_template(const char *path) {
 static void load_config(void) {
     const char *override_path = getenv("HOI4_SHIM_SITES_INI");
     const char *home = getenv("HOME");
-    char path[1024];
+
+    g_config_path[0] = 0;
+    g_config_text[0] = 0;
+    g_config_have_path = 0;
+    g_config_regular = 0;
 
     if (override_path && *override_path) {
-        snprintf(path, sizeof path, "%s", override_path);
+        snprintf(g_config_path, sizeof g_config_path, "%s", override_path);
     } else if (home && *home) {
-        snprintf(path, sizeof path,
+        snprintf(g_config_path, sizeof g_config_path,
                  "%s/Library/Application Support/hoi4-shim/sites.ini", home);
     } else {
         return;
     }
+    g_config_have_path = 1;
 
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen(g_config_path, "rb");
     if (!f) {
         // Only create the default config, never a caller-supplied path.
         if (!override_path || !*override_path)
-            write_template(path);
-        return;
+            write_template(g_config_path);
+        f = fopen(g_config_path, "rb");
+        if (!f) {
+            // A caller-supplied path that does not exist is read-only for us:
+            // never create or rewrite it.
+            struct stat st;
+            g_config_regular = stat(g_config_path, &st) == 0 &&
+                               S_ISREG(st.st_mode);
+            return;
+        }
     }
-    char text[65536];
-    size_t n = fread(text, 1, sizeof text - 1, f);
+    size_t n = fread(g_config_text, 1, sizeof g_config_text - 1, f);
     fclose(f);
-    text[n] = 0;
-    g_override_count = hoi4_shim_parse_sites_ini(text, g_overrides,
+    g_config_text[n] = 0;
+
+    struct stat st;
+    g_config_regular = stat(g_config_path, &st) == 0 && S_ISREG(st.st_mode);
+
+    g_override_count = hoi4_shim_parse_sites_ini(g_config_text, g_overrides,
                                                  SITE_MAX_OVERRIDES);
     if (g_override_count < 0)
         g_override_count = 0;
@@ -780,7 +1192,8 @@ static int effective_enabled(const site_desc *d, site_override *ov) {
 
 static int g_any_hint_in_image;
 
-static void resolve_site(int id, site_override *ov, int enabled) {
+static void resolve_site(int id, site_override *ov, int enabled,
+                         int force_scan) {
     const site_desc *d = &g_table[id];
     site_resolution *r = &g_res[id];
     memset(r, 0, sizeof *r);
@@ -789,9 +1202,12 @@ static void resolve_site(int id, site_override *ov, int enabled) {
         return;
     }
 
-    uintptr_t hint = (ov && ov->has_vmaddr) ? ov->vmaddr : d->vmaddr_hint;
+    // On a uuid mismatch every hint and vmaddr override is ignored: the game
+    // moved, so a stale address is worse than no address.
+    uintptr_t hint =
+        (!force_scan && ov && ov->has_vmaddr) ? ov->vmaddr : d->vmaddr_hint;
     intptr_t slide = main_slide();
-    if (hint && unslid_executable(hint, d->window_len)) {
+    if (!force_scan && hint && unslid_executable(hint, d->window_len)) {
         g_any_hint_in_image = 1;
         const unsigned char *p = (const unsigned char *)(slide + (intptr_t)hint);
         if (hoi4_shim_sig_match(p, d->sig, d->mask, d->window_len)) {
@@ -808,6 +1224,8 @@ static void resolve_site(int id, site_override *ov, int enabled) {
         r->status = SITE_RES_MISS;
         return;
     }
+    if (force_scan)
+        g_tel_rescanned++;
     uintptr_t off = 0;
     size_t n = hoi4_shim_scan_masked((const unsigned char *)base, len, d->sig,
                                     d->mask, d->window_len, &off);
@@ -861,7 +1279,7 @@ static void apply_group_rule(void) {
 static void log_resolution(void) {
     const char *stats = getenv("HOI4_SHIM_SITES_STATS");
     int verbose = stats && atoi(stats) != 0;
-    int interesting = verbose || g_any_hint_in_image;
+    int interesting = verbose || g_any_hint_in_image || g_force_scan;
     for (int i = 0; i < SITE_COUNT && !interesting; i++) {
         site_status s = g_res[i].status;
         if (s == SITE_RES_SCAN || s == SITE_RES_AMBIGUOUS ||
@@ -873,6 +1291,9 @@ static void log_resolution(void) {
 
     hoi4_log(HOI4_LOG_DEBUG, "sites: uuid=%s version=%s build=%s\n", g_uuid,
              g_version, g_build);
+    if (g_stored_uuid[0])
+        hoi4_log(HOI4_LOG_DEBUG, "sites: ini uuid=%s%s\n", g_stored_uuid,
+                 g_force_scan ? " (rescan)" : " (match)");
 
     int hint = 0, scan = 0, miss = 0, disabled = 0, group_off = 0;
     for (int i = 0; i < SITE_COUNT; i++) {
@@ -941,6 +1362,11 @@ void hoi4_shim_report_sites(FILE *f) {
     }
     fprintf(f, "sites:   hint=%d scan=%d miss=%d disabled=%d group_off=%d\n",
             hint, scan, miss, disabled, group_off);
+    fprintf(f,
+            "sites:   uuid_match=%u uuid_mismatch=%u rescanned=%u "
+            "ini_rewritten=%u\n",
+            g_tel_uuid_match, g_tel_uuid_mismatch, g_tel_rescanned,
+            g_tel_ini_rewritten);
     for (int i = 0; i < SITE_COUNT; i++) {
         const site_resolution *r = &g_res[i];
         const char *s = "none";
@@ -958,6 +1384,51 @@ void hoi4_shim_report_sites(FILE *f) {
     }
 }
 
+// After a uuid mismatch the freshly scanned addresses are written back.  A
+// read-only home (or a caller-supplied config) must never crash the shim: the
+// in-memory resolution is already applied, so a failed rewrite is only logged.
+static void rewrite_config_after_rescan(void) {
+    if (!g_config_have_path || !g_config_regular) {
+        hoi4_log(HOI4_LOG_DEBUG,
+                 "sites: rescan done; %s is not a writable regular file, not "
+                 "rewriting",
+                 g_config_have_path ? g_config_path : "(no path)");
+        return;
+    }
+
+    site_override resolved[SITE_MAX_OVERRIDES];
+    int n = 0;
+    for (int i = 0; i < SITE_COUNT && n < SITE_MAX_OVERRIDES; i++) {
+        site_status s = g_res[i].status;
+        if (s != SITE_RES_HINT && s != SITE_RES_SCAN)
+            continue;
+        memset(&resolved[n], 0, sizeof resolved[n]);
+        snprintf(resolved[n].name, sizeof resolved[n].name, "%s",
+                 g_table[i].name);
+        resolved[n].vmaddr = g_res[i].vmaddr;
+        resolved[n].has_vmaddr = 1;
+        n++;
+    }
+    if (n == 0) {
+        // Not the game image (or nothing matched): keep the user's file.
+        hoi4_log(HOI4_LOG_DEBUG,
+                 "sites: rescan done; no site resolved, not rewriting");
+        return;
+    }
+
+    int r = hoi4_shim_rewrite_sites_ini(g_config_path, g_uuid, resolved, n);
+    if (r == 0) {
+        g_tel_ini_rewritten = 1;
+        hoi4_log(HOI4_LOG_INFO, "sites: rescan resolved %d sites, rewrote %s",
+                 n, g_config_path);
+    } else {
+        hoi4_log(HOI4_LOG_WARN,
+                 "sites: rescan resolved %d sites, could not rewrite %s (%d); "
+                 "continuing in memory",
+                 n, g_config_path, r);
+    }
+}
+
 void hoi4_shim_sites_init(void) {
     if (g_initialized)
         return;
@@ -966,10 +1437,31 @@ void hoi4_shim_sites_init(void) {
     load_config();
     read_fingerprint();
 
+    const char *e = getenv("HOI4_SHIM_FORCE_RESCAN");
+    int force = e && *e && atoi(e) != 0;
+    e = getenv("HOI4_SHIM_NO_HINTS");
+    int no_hints = e && *e && atoi(e) != 0;
+
+    g_stored_uuid[0] = 0;
+    (void)hoi4_shim_parse_sites_ini_uuid(g_config_text, g_stored_uuid,
+                                        sizeof g_stored_uuid);
+    int image_known = strcasecmp(g_uuid, "unknown") != 0;
+    int uuid_match = image_known && g_stored_uuid[0] &&
+                     hoi4_shim_uuid_equal(g_stored_uuid, g_uuid);
+    if (uuid_match)
+        g_tel_uuid_match++;
+    else if (image_known)
+        g_tel_uuid_mismatch++;
+
+    g_force_scan = hoi4_shim_need_rescan(g_stored_uuid, g_uuid, force, no_hints);
     for (int i = 0; i < SITE_COUNT; i++) {
         site_override *ov = find_override(g_table[i].name);
-        resolve_site(i, ov, effective_enabled(&g_table[i], ov));
+        resolve_site(i, ov, effective_enabled(&g_table[i], ov), g_force_scan);
     }
     apply_group_rule();
+    // no_hints alone only changes how we resolve; a mismatch (or an explicit
+    // forced rescan) is what persists fresh addresses.
+    if (image_known && (force || !uuid_match))
+        rewrite_config_after_rescan();
     log_resolution();
 }
