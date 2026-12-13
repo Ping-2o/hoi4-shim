@@ -18,7 +18,8 @@ fi
 rm -rf "$DEST"
 rm -f "$LOG" "$LOG.1"
 
-for app in "/Applications/HOI4 Shim.app" "$HOME/Applications/HOI4 Shim.app"; do
+for app in "/Applications/HOI4 Shim.app" "$HOME/Applications/HOI4 Shim.app" \
+           "/Applications/HOI4 Shim Settings.app" "$HOME/Applications/HOI4 Shim Settings.app"; do
     if [ -d "$app" ]; then
         if rm -rf "$app" 2>/dev/null; then
             echo "Removed $app"

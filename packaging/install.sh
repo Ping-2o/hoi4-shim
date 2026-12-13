@@ -77,11 +77,18 @@ fi
 rm -rf "$APPS/HOI4 Shim.app"
 cp -R "$HERE/HOI4 Shim.app" "$APPS/HOI4 Shim.app"
 
+# Settings window (Russian UI) for the same config file.
+if [ -d "$HERE/HOI4 Shim Settings.app" ]; then
+    rm -rf "$APPS/HOI4 Shim Settings.app"
+    cp -R "$HERE/HOI4 Shim Settings.app" "$APPS/HOI4 Shim Settings.app"
+fi
+
 echo "Installed hoi4-shim:"
 echo "  shim:     $DEST/shim.dylib"
 echo "  config:   $DEST/config"
 echo "  sites:    $DEST/sites.ini"
 echo "  launcher: $APPS/HOI4 Shim.app"
+echo "  settings: $APPS/HOI4 Shim Settings.app"
 echo "  doctor:   $DEST/hoi4-shim-doctor"
 echo
 echo "Start the game from the HOI4 Shim app (or see QUICKSTART.md for Steam)."

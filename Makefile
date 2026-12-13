@@ -24,7 +24,12 @@ DIST      := dist
 APP       := $(DIST)/HOI4 Shim.app
 DOCTOR    := hoi4-shim-doctor
 
-.PHONY: all test dist doctor clean fmt zlib-ng mimalloc
+SETTINGS      := $(DIST)/HOI4 Shim Settings.app
+SETTINGS_BIN  := $(SETTINGS)/Contents/MacOS/HOI4 Shim Settings
+SETTINGS_TEST := $(OBJ)/test_settings_config
+SETTINGS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=10.13
+
+.PHONY: all test dist doctor clean fmt zlib-ng mimalloc settings test_settings
 
 all: shim.dylib $(DOCTOR) test_prog test_hook test_alloc test_patch test_sites test_peace test_render test_swizzle
 
@@ -129,6 +134,26 @@ $(DOCTOR): $(OBJ)/doctor.o $(OBJ)/sites.o $(OBJ)/log.o
 doctor: $(DOCTOR)
 	./$(DOCTOR) --game "$(GAME)"
 
+# --- settings app -----------------------------------------------------------
+# Native AppKit app for the launcher config.  It runs on the user's Mac, not
+# inside Rosetta, so it is built for the host architecture (no -arch flag).
+# The bundle path contains spaces, so this is a phony recipe rather than a
+# file target (make splits spaces in target names).
+settings:
+	mkdir -p "$(SETTINGS)/Contents/MacOS" "$(SETTINGS)/Contents/Resources"
+	$(CC) $(SETTINGS_FLAGS) -Itools/settings -framework Cocoa \
+	  -o "$(SETTINGS_BIN)" tools/settings/main.m tools/settings/HOI4Config.m
+	cp tools/settings/Info.plist "$(SETTINGS)/Contents/Info.plist"
+	cp packaging/config "$(SETTINGS)/Contents/Resources/config.template"
+
+$(SETTINGS_TEST): tools/settings/test_config.m tools/settings/HOI4Config.m \
+                  tools/settings/HOI4Config.h packaging/config | $(OBJ)
+	$(CC) $(SETTINGS_FLAGS) -Itools/settings -framework Foundation \
+	  -o $@ tools/settings/test_config.m tools/settings/HOI4Config.m
+
+test_settings: $(SETTINGS_TEST)
+	./$(SETTINGS_TEST)
+
 test_prog: test/test_prog.c
 	$(CC) -arch $(ARCH) -O1 -Wall -o $@ $<
 
@@ -171,7 +196,7 @@ test_swizzle: test/test_swizzle.m src/render.h
 testfile:
 	@echo hello > $@
 
-test: all testfile
+test: all testfile test_settings
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_STATS=1 HOI4_SHIM_CACHE_ANY=1 ./test_prog testfile
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_prog --negcache
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 HOI4_SHIM_ZLIB_STATS=1 HOI4_SHIM_PATCH_RENDER=1 ./test_hook
@@ -202,6 +227,7 @@ dist: shim.dylib $(DOCTOR)
 	cp shim.dylib $(DOCTOR) packaging/install.sh packaging/uninstall.sh \
 	  packaging/QUICKSTART.md packaging/config packaging/sites.ini $(DIST)/
 	chmod +x $(DIST)/install.sh $(DIST)/uninstall.sh $(DIST)/$(DOCTOR)
+	$(MAKE) settings
 	@echo "dist: $(DIST)/ ready"
 
 fmt:

@@ -45,7 +45,9 @@ This installs the shim, config, doctor and launcher under
 `/Applications` (or `~/Applications` when `/Applications` is not writable).
 No `sudo` is needed.
 
-Start the game from **HOI4 Shim.app** instead of the normal icon.
+Start the game from **HOI4 Shim.app** instead of the normal icon.  The same
+install also puts **HOI4 Shim Settings.app** next to it: a small window with
+checkboxes for every patch (section [Настройки](#настройки) below).
 
 If the game lives somewhere unusual, edit the launcher config:
 
@@ -55,6 +57,30 @@ If the game lives somewhere unusual, edit the launcher config:
 
 ```
 GAME_APP=/path/to/hoi4.app
+```
+
+### Настройки
+
+`HOI4 Shim Settings.app` открывает простое окно с галочками. Оно меняет тот
+же файл `~/Library/Application Support/hoi4-shim/config`, сохраняет резервную
+копию `config.bak` и **не запускает игру**.
+
+| Переключатель | Что делает | По умолчанию | Риск |
+| --- | --- | --- | --- |
+| Ускорение рабочих потоков | Убирает лишние блокировки между потоками игры. | Вкл | Низкий |
+| Быстрые атомарные операции | Заменяет медленные атомарные операции на быстрые. | Вкл | Низкий |
+| Быстрая распаковка | Быстрее распаковывает файлы игры (карты, сохранения). | Вкл | Низкий |
+| Быстрый менеджер памяти | Быстрее выделяет память. | Вкл | Низкий |
+| Кэш проверок файлов | Запоминает проверки файлов игры. | Вкл | Низкий |
+| Пропуск лишних кадров | Пропускает лишние кадры на высокой скорости - меньше нагрузки на видеочип. | Выкл | Средний: экспериментальный |
+| Ускорение мирных конференций | Ускоряет мирные конференции. | Выкл | Средний: экспериментальный |
+| Ядра процессора | Сколько ядер отдать игре. | Производительные ядра | Меньше - тише и холоднее, но медленнее |
+
+Если после изменения что-то пошло не так, верните прежний файл:
+
+```sh
+cp "$HOME/Library/Application Support/hoi4-shim/config.bak" \
+   "$HOME/Library/Application Support/hoi4-shim/config"
 ```
 
 ### Starting from Steam
