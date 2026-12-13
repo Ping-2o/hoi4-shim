@@ -10,6 +10,42 @@ already-resolved `WORKER_INC` site) and "the user is here" from a swizzle of
 event.  The SDL Cocoa mouse/key hooks are installed first as the fallback, and
 the swizzle is deferred until AppKit is safely initialized (see below).
 
+## Genuine input, not every event
+
+`sendEvent:` is a firehose: AppKit delivers continuously polled mouse-moved
+events (often with a zero delta), key-up and flags-changed events, periodic
+timers and app-defined housekeeping.  Stamping all of them kept the input
+boost alive permanently, so the active ratio never got a chance to skip:
+
+```
+render: drawn=4842 skipped=0 boost=4768 active=0/0 quiet=0/0 full=74
+        ticks=278 input=25498 tick_stamps=284 saved_ms=0 swizzle=1
+```
+
+Every event is now classified before it may stamp:
+
+| Event | Counts? |
+|---|---|
+| mouse moved / dragged | only with a non-zero `deltaX`/`deltaY` (otherwise the window position is compared with the last one) |
+| left/right/other mouse down/up | yes |
+| scroll wheel | only with a non-zero delta |
+| key down (including repeats) | yes |
+| key up, flags-changed | no |
+| periodic, app/system/AppKit-defined, cursor, mouse enter/exit | no |
+| magnify / rotate / swipe | yes |
+
+The SDL fallback hooks classify the same way: in the 1.17 binary both take the
+`NSEvent` as their second argument (`0x102517d54`/`0x102514c9d`
+`movq %rsi, %rbx` before `-[NSEvent type]`/`-[NSEvent keyCode]`).
+
+The boost is a **one-shot window**, separate from the active ratio.  A genuine
+event arms `boost_until = now + HOI4_SHIM_RENDER_INPUT_MS`; the next frame draws
+and consumes the window (reset the ratio), and the following frames run the
+ratio again even though the input was recent.  A burst never extends an active
+window, and after a consumed window the next arm waits a full window from the
+previous arm.  So input can draw a frame immediately, but it cannot force every
+frame.
+
 ## Why a ratio, not a time cap
 
 The first policy capped the active rate at 30 FPS: skip when the last draw was
@@ -129,14 +165,15 @@ With `HOI4_SHIM_PATCH_RENDER=1`:
 
 | Condition | Mode | Behaviour |
 |---|---|---|
-| input within 100 ms | boost | draw immediately, reset the ratio counter |
+| boost window armed | boost | draw this frame, consume the window and reset the ratio counter |
 | hourly tick within 80 ms | active | draw 1 of every N frames (`EVERY`, default 2), regardless of frame duration |
 | paused / speed 1-3, quiet disabled | full | draw every frame (60 FPS nominal) |
 | paused, `HOI4_SHIM_RENDER_QUIET=1`, no input for 2 s | quiet | cap at 15 FPS |
 
 A tick/input stamp of 0 means "never happened yet", so a fresh process starts in
 full mode.  Entering active mode always starts at sequence 0, so the first frame
-draws; a boost resets the sequence as well.
+draws; a boost resets the sequence as well.  `last_input_ns` is kept only for
+the quiet timer; the boost decision reads the separate `boost_until_ns`.
 
 ## Environment
 
@@ -163,13 +200,18 @@ rest of the layer keeps working.
 
 ```
 render: drawn=... skipped=... boost=... active=<draw>/<skip> quiet=<draw>/<skip>
-        full=... ticks=... input=... tick_stamps=... saved_ms=... swizzle=<0|1>
+        full=... ticks=... input_events=... input_stamps=... tick_stamps=...
+        saved_ms=... swizzle=<0|1>
 ```
 
 `ticks` counts hourly-tick hook entries, `tick_stamps` counts every tick stamp
-(hourly hook plus the derived worker entry), `input` counts input events
-(`sendEvent:` or the SDL fallback), `swizzle` says whether `sendEvent:` was
-swizzled, and `boost` counts frames drawn because of the input boost.
+(hourly hook plus the derived worker entry), `input_events` counts every event
+seen by any input source (`sendEvent:` or the SDL fallback), `input_stamps`
+counts the events that passed classification and stamped the clock, `swizzle`
+says whether `sendEvent:` was swizzled, and `boost` counts frames drawn because
+of the input boost.  In the swizzled path the gap between `input_events` and
+`input_stamps` is the ignored traffic (zero-delta motion, key up, periodic,
+flags-changed, ...).
 `saved_ms` is an estimate: `skipped * average frame interval`, where the
 interval is measured between consecutive `Render` entries (drawn or skipped).
 It is not a profile; it says how much wall time the skipped frames represent.
@@ -179,11 +221,18 @@ It is not a profile; it says how much wall time the skipped frames represent.
 * `test/test_sites.c` checks every site's masked window at its hint against the
   real game binary (when installed) and requires a unique match.
 * `test/test_render.c` drives `hoi4_shim_render_decide` with a fake clock
-  through all four modes, the boundaries (80 ms tick, 100 ms input, 66.67 ms
+  through all four modes, the boundaries (80 ms tick, boost window, 66.67 ms
   quiet cap), precedence, the shared input stamp and bad arguments.  The ratio
   cases cover: active tick -> every 2nd frame skipped even when frames take
-  50 ms; input boost overrides a pending skip and resets the sequence;
-  paused -> no skip; `EVERY=1` -> no skip; `EVERY=4`; and the 1-4 clamp.
+  50 ms; an armed boost draws one frame and resets the sequence, then the ratio
+  resumes even with recent input; paused -> no skip; `EVERY=1` -> no skip;
+  `EVERY=4`; and the 1-4 clamp.  The input cases cover the classify table
+  (zero-delta motion, key up, flags-changed, periodic and app-defined are
+  ignored; real motion, buttons, scroll, key down are not), the arming rule
+  (no extension of an active window, one arm per window) and a sticky-burst
+  scenario: 1400 irrelevant events leave `boost_until` at 0, so the 1-of-2
+  active skip still engages while the tick is active; one genuine event arms a
+  single window that a following burst cannot extend.
 * `test/test_swizzle.m` builds a dummy ObjC class, exchanges `sendEvent:` with
   a replacement via the objc runtime, checks the replacement runs and still
   reaches the original exactly once, then restores it.
@@ -205,10 +254,12 @@ It is not a profile; it says how much wall time the skipped frames represent.
 3. Take a new 10 s `sample` of the main thread in both runs.
 4. Expected: `skipped` is now greater than 0 during active late-game ticks
    (with the old 30 FPS cap it was 0), `active` shows roughly equal draw/skip,
-   `saved_ms` is a large fraction of the run, the render/UI-gfx share of the
-   main thread falls by about half while time is running, and 30-day wall time
-   is lower with the layer on.  Audio, tooltips, focus and the cursor behave
-   normally.
+   `boost` is much smaller than `drawn` (one frame per armed window, not every
+   frame), `input_stamps` is much smaller than `input_events` in the swizzled
+   path, `saved_ms` is a large fraction of the run, the render/UI-gfx share of
+   the main thread falls by about half while time is running, and 30-day wall
+   time is lower with the layer on.  Audio, tooltips, focus and the cursor
+   behave normally.
 5. Also check: paused and speed 1 stay at full rate (`active`/`quiet` counters
    do not grow), moving the mouse or pressing a key wakes the frame instantly
    (`boost` grows), and quiet mode (if enabled) drops to 15 FPS only after 2 s.

@@ -10,6 +10,7 @@
 #include "sites.h"
 
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -41,11 +42,12 @@ int hoi4_shim_render_decide(const hoi4_render_policy *p,
     const uint64_t since_input = since_ns(c->now_ns, c->last_input_ns);
     const uint64_t since_draw = since_ns(c->now_ns, c->last_draw_ns);
 
-    // A real input event always wins: it must be on screen immediately.
-    // last_input_ns == 0 means no input has happened yet (never a boost at
-    // process start).
-    if (p->input_boost_ms && c->last_input_ns &&
-        since_input <= (uint64_t)p->input_boost_ms * 1000000ull) {
+    // An armed boost window draws exactly one frame.  It is separate from
+    // last_input_ns (which only feeds the quiet timer): the live layer
+    // consumes boost_until_ns on this draw, so a stream of events cannot force
+    // every frame.  boost_until_ns == 0 means no window is armed.
+    if (p->input_boost_ms && c->boost_until_ns &&
+        c->now_ns < c->boost_until_ns) {
         out->mode = HOI4_RENDER_MODE_BOOST;
         out->draw = 1;
         return 0;
@@ -83,6 +85,85 @@ int hoi4_shim_render_decide(const hoi4_render_policy *p,
     return 0;
 }
 
+// NSEvent types (AppKit's NSEventType values, stable since 10.12).  The shim
+// links only libobjc, so these are numeric here instead of AppKit constants.
+enum {
+    EV_LEFT_MOUSE_DOWN = 1,
+    EV_LEFT_MOUSE_UP = 2,
+    EV_RIGHT_MOUSE_DOWN = 3,
+    EV_RIGHT_MOUSE_UP = 4,
+    EV_MOUSE_MOVED = 5,
+    EV_LEFT_MOUSE_DRAGGED = 6,
+    EV_RIGHT_MOUSE_DRAGGED = 7,
+    EV_MOUSE_ENTERED = 8,
+    EV_MOUSE_EXITED = 9,
+    EV_KEY_DOWN = 10,
+    EV_KEY_UP = 11,
+    EV_FLAGS_CHANGED = 12,
+    EV_APPKIT_DEFINED = 13,
+    EV_SYSTEM_DEFINED = 14,
+    EV_APPLICATION_DEFINED = 15,
+    EV_PERIODIC = 16,
+    EV_CURSOR_UPDATE = 17,
+    EV_ROTATE = 18,
+    EV_SCROLL_WHEEL = 22,
+    EV_OTHER_MOUSE_DOWN = 25,
+    EV_OTHER_MOUSE_UP = 26,
+    EV_OTHER_MOUSE_DRAGGED = 27,
+    EV_MAGNIFY = 30,
+    EV_SWIPE = 31
+};
+
+int hoi4_shim_input_classify(uint64_t event_type, double delta_x,
+                             double delta_y) {
+    switch (event_type) {
+    // Motion only counts when the pointer actually moved.  AppKit delivers
+    // mouse-moved events continuously (and the game polls them), so a
+    // zero-delta event is not user activity.
+    case EV_MOUSE_MOVED:
+    case EV_LEFT_MOUSE_DRAGGED:
+    case EV_RIGHT_MOUSE_DRAGGED:
+    case EV_OTHER_MOUSE_DRAGGED:
+        return delta_x != 0.0 || delta_y != 0.0;
+    // A scroll phase event can also carry a zero delta; require movement.
+    case EV_SCROLL_WHEEL:
+        return delta_x != 0.0 || delta_y != 0.0;
+    case EV_LEFT_MOUSE_DOWN:
+    case EV_LEFT_MOUSE_UP:
+    case EV_RIGHT_MOUSE_DOWN:
+    case EV_RIGHT_MOUSE_UP:
+    case EV_OTHER_MOUSE_DOWN:
+    case EV_OTHER_MOUSE_UP:
+        return 1;
+    // Key down (including repeats) is real; key up, modifier changes and the
+    // periodic/app-defined housekeeping events are not.
+    case EV_KEY_DOWN:
+        return 1;
+    case EV_ROTATE:
+    case EV_MAGNIFY:
+    case EV_SWIPE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int hoi4_shim_boost_arm(uint64_t now_ns, uint64_t boost_until_ns,
+                        uint64_t last_arm_ns, uint32_t boost_ms) {
+    if (!boost_ms)
+        return 0;
+    // Never extend a window that is still active: a burst of events can keep
+    // the boost alive for at most the window it armed.
+    if (boost_until_ns && now_ns < boost_until_ns)
+        return 0;
+    // After a window was consumed (boost_until_ns cleared on the boosted
+    // frame) the next arm waits a full window from the previous one.
+    if (last_arm_ns && since_ns(now_ns, last_arm_ns) <
+                           (uint64_t)boost_ms * 1000000ull)
+        return 0;
+    return 1;
+}
+
 // ---------------------------------------------------------------------------
 // live state
 // ---------------------------------------------------------------------------
@@ -93,7 +174,9 @@ static int g_stats;
 static int g_rollback_at_exit;
 
 static _Atomic uint64_t g_last_tick_ns;
-static _Atomic uint64_t g_last_input_ns;
+static _Atomic uint64_t g_last_input_ns;   // last genuine input (quiet timer)
+static _Atomic uint64_t g_boost_until_ns;  // armed boost window, consumed on draw
+static _Atomic uint64_t g_last_arm_ns;     // last time a window was armed
 static _Atomic uint64_t g_last_draw_ns;
 static _Atomic uint32_t g_active_seq;
 static _Atomic int g_have_drawn;
@@ -107,7 +190,8 @@ static _Atomic uint64_t g_quiet_draw;
 static _Atomic uint64_t g_quiet_skip;
 static _Atomic uint64_t g_full_draw;
 static _Atomic uint64_t g_tick_calls;
-static _Atomic uint64_t g_input_events;
+static _Atomic uint64_t g_input_events;  // every event seen by any source
+static _Atomic uint64_t g_input_stamps;  // events that counted as activity
 static _Atomic uint64_t g_tick_stamps;
 static _Atomic uint64_t g_prev_render_ns;  // last Render entry, for frame cost
 static _Atomic uint64_t g_frame_total_ns;  // sum of frame intervals
@@ -180,6 +264,8 @@ static int render_should_skip(void) {
     c.last_tick_ns = atomic_load_explicit(&g_last_tick_ns, memory_order_relaxed);
     c.last_input_ns =
         atomic_load_explicit(&g_last_input_ns, memory_order_relaxed);
+    c.boost_until_ns =
+        atomic_load_explicit(&g_boost_until_ns, memory_order_relaxed);
     c.last_draw_ns = atomic_load_explicit(&g_last_draw_ns, memory_order_relaxed);
     c.active_seq = atomic_load_explicit(&g_active_seq, memory_order_relaxed);
     c.have_drawn = atomic_load_explicit(&g_have_drawn, memory_order_relaxed);
@@ -193,6 +279,8 @@ static int render_should_skip(void) {
         atomic_fetch_add_explicit(&g_boost, 1, memory_order_relaxed);
         // Input resets the ratio so the next active frame draws immediately.
         atomic_store_explicit(&g_active_seq, 0, memory_order_relaxed);
+        // One-shot: consume the window so the rest of it runs on the ratio.
+        atomic_store_explicit(&g_boost_until_ns, 0, memory_order_relaxed);
         break;
     case HOI4_RENDER_MODE_ACTIVE:
         atomic_fetch_add_explicit(&g_active_draw, d.draw, memory_order_relaxed);
@@ -235,10 +323,82 @@ static void stamp_tick(void) {
     atomic_fetch_add_explicit(&g_tick_stamps, 1, memory_order_relaxed);
 }
 
-static void stamp_input(void) {
-    atomic_store_explicit(&g_last_input_ns, hoi4_shim_now_ns(),
-                          memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+// A classified event: stamp the quiet timer and arm one boost window.
+static void note_input_activity(void) {
+    uint64_t now = hoi4_shim_now_ns();
+    atomic_store_explicit(&g_last_input_ns, now, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_input_stamps, 1, memory_order_relaxed);
+
+    uint64_t until =
+        atomic_load_explicit(&g_boost_until_ns, memory_order_relaxed);
+    uint64_t last_arm =
+        atomic_load_explicit(&g_last_arm_ns, memory_order_relaxed);
+    if (!hoi4_shim_boost_arm(now, until, last_arm, g_policy.input_boost_ms))
+        return;
+    uint64_t wanted = now + (uint64_t)g_policy.input_boost_ms * 1000000ull;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_boost_until_ns, &until, wanted, memory_order_relaxed,
+            memory_order_relaxed))
+        atomic_store_explicit(&g_last_arm_ns, now, memory_order_relaxed);
+}
+
+// NSEvent accessors.  No AppKit headers/symbols: selectors are looked up by
+// name and objc_msgSend does the dispatch (sendEvent: only runs once AppKit is
+// up, so the classes and ABI are the real ones).
+typedef struct {
+    double x, y;
+} hoi4_point;
+
+static SEL g_sel_type;
+static SEL g_sel_delta_x;
+static SEL g_sel_delta_y;
+static SEL g_sel_location;
+static hoi4_point g_last_mouse;
+static int g_have_mouse;
+
+static void init_event_selectors(void) {
+    if (g_sel_type)
+        return;
+    g_sel_type = sel_registerName("type");
+    g_sel_delta_x = sel_registerName("deltaX");
+    g_sel_delta_y = sel_registerName("deltaY");
+    g_sel_location = sel_registerName("locationInWindow");
+}
+
+static int event_is_activity(id event) {
+    if (!event)
+        return 0;
+    init_event_selectors();
+    uint64_t type =
+        (uint64_t)((unsigned long (*)(id, SEL))objc_msgSend)(event, g_sel_type);
+    double dx = 0.0, dy = 0.0;
+    switch (type) {
+    case EV_MOUSE_MOVED:
+    case EV_LEFT_MOUSE_DRAGGED:
+    case EV_RIGHT_MOUSE_DRAGGED:
+    case EV_OTHER_MOUSE_DRAGGED: {
+        dx = ((double (*)(id, SEL))objc_msgSend)(event, g_sel_delta_x);
+        dy = ((double (*)(id, SEL))objc_msgSend)(event, g_sel_delta_y);
+        if (dx != 0.0 || dy != 0.0)
+            return 1;
+        // Some paths report a zero delta even when the pointer moved: fall
+        // back to the window position and compare with the last one.
+        hoi4_point p =
+            ((hoi4_point(*)(id, SEL))objc_msgSend)(event, g_sel_location);
+        int moved =
+            g_have_mouse && (p.x != g_last_mouse.x || p.y != g_last_mouse.y);
+        g_last_mouse = p;
+        g_have_mouse = 1;
+        return moved;
+    }
+    case EV_SCROLL_WHEEL:
+        dx = ((double (*)(id, SEL))objc_msgSend)(event, g_sel_delta_x);
+        dy = ((double (*)(id, SEL))objc_msgSend)(event, g_sel_delta_y);
+        break;
+    default:
+        break;
+    }
+    return hoi4_shim_input_classify(type, dx, dy);
 }
 
 static uint64_t thunk_tick(void *a, void *b, void *c, void *d, void *e,
@@ -255,15 +415,23 @@ static uint64_t thunk_worker_run(void *a, void *b, void *c, void *d, void *e,
     [[clang::musttail]] return g_worker_tramp(a, b, c, d, e, f);
 }
 
+// SDL Cocoa fallback.  Both handlers take the NSEvent as their second
+// argument in the 1.17 build: 0x102517d54 `movq %rsi, %rbx` then
+// `-[NSEvent type]`, and 0x102514c9d `movq %rsi, %rbx` then
+// `-[NSEvent keyCode]`.  Classify them exactly like the sendEvent: swizzle.
 static uint64_t thunk_input_mouse(void *a, void *b, void *c, void *d, void *e,
                                   void *f) {
-    stamp_input();
+    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    if (event_is_activity((id)b))
+        note_input_activity();
     [[clang::musttail]] return g_input_mouse_tramp(a, b, c, d, e, f);
 }
 
 static uint64_t thunk_input_key(void *a, void *b, void *c, void *d, void *e,
                                 void *f) {
-    stamp_input();
+    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    if (event_is_activity((id)b))
+        note_input_activity();
     [[clang::musttail]] return g_input_key_tramp(a, b, c, d, e, f);
 }
 
@@ -276,7 +444,9 @@ static uint64_t thunk_input_key(void *a, void *b, void *c, void *d, void *e,
 static void (*g_orig_send_event)(id, SEL, id);
 
 static void send_event_replacement(id self, SEL _cmd, id event) {
-    stamp_input();
+    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    if (event_is_activity(event))
+        note_input_activity();
     if (g_orig_send_event)
         g_orig_send_event(self, _cmd, event);
 }
@@ -582,7 +752,8 @@ __attribute__((destructor)) static void render_fini(void) {
         fprintf(stderr,
                 "[hoi4-shim] render: drawn=%llu skipped=%llu boost=%llu "
                 "active=%llu/%llu quiet=%llu/%llu full=%llu ticks=%llu "
-                "input=%llu tick_stamps=%llu saved_ms=%llu swizzle=%d\n",
+                "input_events=%llu input_stamps=%llu tick_stamps=%llu "
+                "saved_ms=%llu swizzle=%d\n",
                 (unsigned long long)g_drawn, (unsigned long long)g_skipped,
                 (unsigned long long)g_boost, (unsigned long long)g_active_draw,
                 (unsigned long long)g_active_skip,
@@ -591,6 +762,7 @@ __attribute__((destructor)) static void render_fini(void) {
                 (unsigned long long)g_full_draw,
                 (unsigned long long)g_tick_calls,
                 (unsigned long long)g_input_events,
+                (unsigned long long)g_input_stamps,
                 (unsigned long long)g_tick_stamps,
                 (unsigned long long)render_saved_ms(),
                 atomic_load(&g_swizzle_ok));
@@ -602,14 +774,15 @@ __attribute__((destructor)) static void render_fini(void) {
 void hoi4_shim_report_render(FILE *f) {
     fprintf(f,
             "render:  drawn=%llu skipped=%llu boost=%llu active=%llu/%llu "
-            "quiet=%llu/%llu full=%llu ticks=%llu input=%llu tick_stamps=%llu "
-            "saved_ms=%llu swizzle=%d\n",
+            "quiet=%llu/%llu full=%llu ticks=%llu input_events=%llu "
+            "input_stamps=%llu tick_stamps=%llu saved_ms=%llu swizzle=%d\n",
             (unsigned long long)g_drawn, (unsigned long long)g_skipped,
             (unsigned long long)g_boost, (unsigned long long)g_active_draw,
             (unsigned long long)g_active_skip, (unsigned long long)g_quiet_draw,
             (unsigned long long)g_quiet_skip, (unsigned long long)g_full_draw,
             (unsigned long long)g_tick_calls,
             (unsigned long long)g_input_events,
+            (unsigned long long)g_input_stamps,
             (unsigned long long)g_tick_stamps,
             (unsigned long long)render_saved_ms(),
             atomic_load(&g_swizzle_ok));
@@ -625,12 +798,25 @@ void hoi4_shim_test_render_bind(void) {
     g_render_tramp = (tramp6)hoi4_shim_near_hook_original(SITE_RENDER_FRAME);
 }
 
-// Drive the same input stamp the sendEvent: swizzle uses, so the limiter can
-// be checked against the new input source without AppKit.
-void hoi4_shim_test_input_stamp(void) { stamp_input(); }
+// Feed one event through the same classification and stamp path as
+// sendEvent:, without AppKit.
+void hoi4_shim_test_input_event(uint64_t event_type, double delta_x,
+                                double delta_y) {
+    atomic_fetch_add_explicit(&g_input_events, 1, memory_order_relaxed);
+    if (hoi4_shim_input_classify(event_type, delta_x, delta_y))
+        note_input_activity();
+}
 
 uint64_t hoi4_shim_test_last_input_ns(void) {
     return atomic_load_explicit(&g_last_input_ns, memory_order_relaxed);
+}
+
+uint64_t hoi4_shim_test_boost_until_ns(void) {
+    return atomic_load_explicit(&g_boost_until_ns, memory_order_relaxed);
+}
+
+uint64_t hoi4_shim_test_input_stamps(void) {
+    return atomic_load_explicit(&g_input_stamps, memory_order_relaxed);
 }
 
 // mode 0: fresh clock (draw), 1: active and just drew (skip),
@@ -640,18 +826,24 @@ void hoi4_shim_test_render_force(int mode) {
     if (mode == 1) {
         atomic_store(&g_last_tick_ns, now);
         atomic_store(&g_last_draw_ns, now);
+        atomic_store(&g_boost_until_ns, 0);
         // Second active frame with the default EVERY=2: the ratio skips it.
         atomic_store(&g_active_seq, 1);
         atomic_store(&g_have_drawn, 1);
     } else if (mode == 2) {
         atomic_store(&g_last_tick_ns, now);
         atomic_store(&g_last_input_ns, now);
+        atomic_store(&g_boost_until_ns,
+                     now + (uint64_t)g_policy.input_boost_ms * 1000000ull);
+        atomic_store(&g_last_arm_ns, now);
         atomic_store(&g_last_draw_ns, now);
         atomic_store(&g_active_seq, 0);
         atomic_store(&g_have_drawn, 1);
     } else {
         atomic_store(&g_last_tick_ns, 0);
         atomic_store(&g_last_input_ns, 0);
+        atomic_store(&g_boost_until_ns, 0);
+        atomic_store(&g_last_arm_ns, 0);
         atomic_store(&g_last_draw_ns, 0);
         atomic_store(&g_active_seq, 0);
         atomic_store(&g_have_drawn, 0);

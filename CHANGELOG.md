@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Render throttle input boost.
+
+* `sendEvent:` no longer stamps every event.  Only genuine activity counts
+  (mouse motion with a non-zero delta, buttons, scroll with a delta, key down,
+  gestures); zero-delta motion, key up, flags-changed, periodic and
+  app-defined events are ignored.  The boost is a one-shot window that draws
+  one frame and resets the ratio, and a burst cannot extend it.  A 197 s run
+  had `skipped=0 boost=4768` because continuously polled events kept the boost
+  alive; the render line now reports `input_events` and `input_stamps`
+  separately.
+
 Render throttle policy.
 
 * The active-mode cap is now an activity-driven ratio instead of a 30 FPS

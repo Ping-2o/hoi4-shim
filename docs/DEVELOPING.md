@@ -222,8 +222,9 @@ without re-testing under Rosetta.
   windows (whole instructions) and a jump write/rollback on prologue stubs.
   With a game binary (argv or `HOI4_SHIM_TEST_GAME`) it also verifies the
   embedded signature windows against the file.
-* `test_render` - the limiter core with a fake clock, including an input stamp
-  from the same source the `sendEvent:` swizzle uses.
+* `test_render` - the limiter core with a fake clock, the NSEvent classify
+  table, the boost-arming rule and a sticky-burst scenario driving the same
+  input path the `sendEvent:` swizzle uses.
 * `test_swizzle` - an ObjC dummy class: `method_exchangeImplementations` runs
   the replacement, the replacement reaches the original exactly once, and
   unswizzling restores the method.
@@ -236,7 +237,7 @@ without re-testing under Rosetta.
 were written.
 
 The exported symbols used by the tests are listed in `src/exports.txt`; only
-those four test helpers are exported.
+those test helpers and the pure limiter/classify functions are exported.
 
 ## Building the vendored dependencies
 
