@@ -24,7 +24,13 @@
 #include <unistd.h>
 
 // ---------------------------------------------------------------------------
-// prologue signatures (exact byte copies of the 1.17 x86_64 build)
+// prologue signatures (byte copies of the 1.17 x86_64 build)
+//
+// Most signatures are exact.  inflate/deflate are 40 bytes with a mask that
+// wildcards the stack-frame size and the relative branch displacements: those
+// are the bytes a small rebuild changes, while the surrounding opcodes and
+// register/offset structure stay stable.  Length plus masked bytes keep them
+// unique even though the image carries a second static zlib copy.
 // ---------------------------------------------------------------------------
 
 // clang-format off
@@ -34,7 +40,15 @@ static const unsigned char sig_inflate_init2[] = {
 static const unsigned char sig_inflate[] = {
     0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
     0x53,0x48,0x81,0xec,0x88,0x00,0x00,0x00,0x48,0x89,0x75,0x88,
-    0xb8,0xfe,0xff,0xff,0xff,0x48};
+    0xb8,0xfe,0xff,0xff,0xff,0x48,0x85,0xff,0x0f,0x84,0x47,0x24,
+    0x00,0x00,0x49,0x89};
+// 0x00 = wildcard: stack-size immediate (16..19), rbp offset (23) and the
+// rel32 of the first branch (34..37).
+static const unsigned char mask_inflate[] = {
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0x00,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x00,
+    0x00,0x00,0xff,0xff};
 static const unsigned char sig_inflate_end[] = {
     0x55,0x48,0x89,0xe5,0x53,0x50,0xb8,0xfe,0xff,0xff,0xff,0x48,
     0x85,0xff,0x74,0x3f,0x48,0x89,0xfb,0x48,0x8b,0x77,0x38,0x48};
@@ -44,7 +58,15 @@ static const unsigned char sig_deflate_init2[] = {
 static const unsigned char sig_deflate[] = {
     0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
     0x53,0x48,0x83,0xec,0x18,0xb8,0xfe,0xff,0xff,0xff,0x48,0x85,
-    0xff,0x0f,0x84,0x53,0x02,0x00};
+    0xff,0x0f,0x84,0x53,0x02,0x00,0x00,0x83,0xfe,0x05,0x0f,0x87,
+    0x4a,0x02,0x00,0x00};
+// 0x00 = wildcard: stack-size immediate (16) and both rel32 branches
+// (27..30, 36..39).
+static const unsigned char mask_deflate[] = {
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,
+    0x00,0x00,0x00,0x00};
 static const unsigned char sig_deflate_end[] = {
     0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0xb8,0xfe,0xff,0xff,0xff,
     0x48,0x85,0xff,0x0f,0x84,0xab,0x00,0x00,0x00,0x48,0x89,0xfb};
@@ -64,6 +86,21 @@ static const unsigned char sig_inflate_reset[] = {
 // mov eax,1 ; xchg [rbx+0x48],eax   (window starts 5 bytes before the opcode)
 static const unsigned char sig_xchg_state_1[] = {0xb8,0x01,0x00,0x00,0x00,0x87,0x43,0x48};
 static const unsigned char sig_xchg_state_2[] = {0xb8,0x02,0x00,0x00,0x00,0x87,0x43,0x48};
+
+// CTaskThread::Run pop path (1.17).  The queue slot owns one reference to the
+// task; the pop does `lock inc [item+8]` (consumer copy) followed by
+// `lock dec [item+8]` (queue release).  Both are under the queue mutex, so the
+// pair is a pure ownership transfer at net zero: the consumer can take the
+// queue's reference directly.  Removing both is a two-site patch:
+//   INC: testq rbx,rbx ; je +0x38 ; lock incl [rbx+8]
+//   DEC: lock decl [rdi+8] ; jne +7 ; mov (%rdi),%rax ; call *8(%rax) ; nop
+// The DEC window is rewritten to `jmp +0xb` so the now-unreachable destroy path
+// is skipped as well (at pop time the transferred reference is still alive).
+static const unsigned char sig_worker_inc[] = {0x48,0x85,0xdb,0x74,0x38,0xf0,0xff,0x43,0x08};
+static const unsigned char sig_worker_dec[] = {0xf0,0xff,0x4f,0x08,0x75,0x07,0x48,0x8b,0x07,0xff,0x50,0x08,0x90};
+static const unsigned char patch_worker_inc[] = {0x90,0x90,0x90,0x90};
+// jmp 0x102a16e70 (from 0x102a16e65), then four NOPs over the old dec bytes.
+static const unsigned char patch_worker_dec[] = {0xeb,0x0b,0x90,0x90,0x90,0x90};
 // clang-format on
 
 // ---------------------------------------------------------------------------
@@ -75,51 +112,64 @@ static site_desc g_table[SITE_COUNT] = {
     [SITE_INFLATE_INIT2] = {
         "inflateInit2_", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STREAM, 0x102992090, sig_inflate_init2, NULL,
-        sizeof sig_inflate_init2, 0, 0, 0, 6, 0, NULL},
+        sizeof sig_inflate_init2, 0, 0, 0, 6, 0, NULL, NULL, 0},
     [SITE_INFLATE] = {
         "inflate", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
-        SITE_GROUP_STREAM, 0x1029922d0, sig_inflate, NULL,
-        sizeof sig_inflate, 0, 0, 0, 6, 1, NULL},
+        SITE_GROUP_STREAM, 0x1029922d0, sig_inflate, mask_inflate,
+        sizeof sig_inflate, 0, 0, 0, 6, 1, NULL, NULL, 0},
     [SITE_INFLATE_END] = {
         "inflateEnd", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STREAM, 0x102994910, sig_inflate_end, NULL,
-        sizeof sig_inflate_end, 0, 0, 0, 5, 1, NULL},
+        sizeof sig_inflate_end, 0, 0, 0, 5, 1, NULL, NULL, 0},
     [SITE_DEFLATE_INIT2] = {
         "deflateInit2_", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STREAM, 0x10298d7f0, sig_deflate_init2, NULL,
-        sizeof sig_deflate_init2, 0, 0, 0, 6, 0, NULL},
+        sizeof sig_deflate_init2, 0, 0, 0, 6, 0, NULL, NULL, 0},
     [SITE_DEFLATE] = {
         "deflate", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
-        SITE_GROUP_STREAM, 0x10298e5f0, sig_deflate, NULL,
-        sizeof sig_deflate, 0, 0, 0, 6, 1, NULL},
+        SITE_GROUP_STREAM, 0x10298e5f0, sig_deflate, mask_deflate,
+        sizeof sig_deflate, 0, 0, 0, 6, 1, NULL, NULL, 0},
     [SITE_DEFLATE_END] = {
         "deflateEnd", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STREAM, 0x10298daa0, sig_deflate_end, NULL,
-        sizeof sig_deflate_end, 0, 0, 0, 6, 1, NULL},
+        sizeof sig_deflate_end, 0, 0, 0, 6, 1, NULL, NULL, 0},
     [SITE_CRC32] = {
         "crc32", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STATELESS, 0x10298d060, sig_crc32, NULL,
-        sizeof sig_crc32, 0, 0, 0, 9, 0, NULL},
+        sizeof sig_crc32, 0, 0, 0, 9, 0, NULL, NULL, 0},
     [SITE_ADLER32] = {
         "adler32", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STATELESS, 0x10298ca30, sig_adler32, NULL,
-        sizeof sig_adler32, 0, 0, 0, 7, 0, NULL},
+        sizeof sig_adler32, 0, 0, 0, 7, 0, NULL, NULL, 0},
     [SITE_DEFLATE_RESET_KEEP] = {
         "deflateResetKeep", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STREAM, 0x10298db80, sig_deflate_reset_keep, NULL,
-        sizeof sig_deflate_reset_keep, 0, 0, 0, 6, 1, NULL},
+        sizeof sig_deflate_reset_keep, 0, 0, 0, 6, 1, NULL, NULL, 0},
     [SITE_INFLATE_RESET] = {
         "inflateReset", SITE_LAYER_ZLIB, SITE_KIND_NEAR_HOOK,
         SITE_GROUP_STREAM, 0x102991e70, sig_inflate_reset, NULL,
-        sizeof sig_inflate_reset, 0, 0, 0, 9, 1, NULL},
+        sizeof sig_inflate_reset, 0, 0, 0, 9, 1, NULL, NULL, 0},
     [SITE_XCHG_STATE_1] = {
         "XCHG_STATE_1", SITE_LAYER_XCHG, SITE_KIND_BYTE_PATCH,
         SITE_GROUP_NONE, 0x102a16eb9, sig_xchg_state_1, NULL,
-        sizeof sig_xchg_state_1, 5, 0x87, 0x89, 0, 0, NULL},
+        sizeof sig_xchg_state_1, 5, 0x87, 0x89, 0, 0, NULL, NULL, 0},
     [SITE_XCHG_STATE_2] = {
         "XCHG_STATE_2", SITE_LAYER_XCHG, SITE_KIND_BYTE_PATCH,
         SITE_GROUP_NONE, 0x102a16edd, sig_xchg_state_2, NULL,
-        sizeof sig_xchg_state_2, 5, 0x87, 0x89, 0, 0, NULL},
+        sizeof sig_xchg_state_2, 5, 0x87, 0x89, 0, 0, NULL, NULL, 0},
+    // DEC is listed before INC on purpose: if only one of the pair were ever
+    // applied, skipping the release first leaks a reference, while removing
+    // the acquire first could destroy the task before it runs.
+    [SITE_WORKER_DEC] = {
+        "WORKER_DEC", SITE_LAYER_WORKER, SITE_KIND_BYTE_PATCH,
+        SITE_GROUP_NONE, 0x102a16e63, sig_worker_dec, NULL,
+        sizeof sig_worker_dec, 0, 0, 0, 0, 0, NULL,
+        patch_worker_dec, sizeof patch_worker_dec},
+    [SITE_WORKER_INC] = {
+        "WORKER_INC", SITE_LAYER_WORKER, SITE_KIND_BYTE_PATCH,
+        SITE_GROUP_NONE, 0x102a16e33, sig_worker_inc, NULL,
+        sizeof sig_worker_inc, 5, 0, 0, 0, 0, NULL,
+        patch_worker_inc, sizeof patch_worker_inc},
 };
 
 static site_resolution g_res[SITE_COUNT];
@@ -534,8 +584,8 @@ static void write_template(const char *path) {
         "# hoi4-shim site table overrides\n"
         "#\n"
         "# One section per site.  Unknown sites and keys are ignored.\n"
-        "# Values here are defaults: HOI4_SHIM_ZLIB and HOI4_SHIM_PATCH_XCHG\n"
-        "# (when set) take precedence over 'enabled'.\n"
+        "# Values here are defaults: HOI4_SHIM_ZLIB, HOI4_SHIM_PATCH_XCHG and\n"
+        "# HOI4_SHIM_PATCH_WORKER (when set) take precedence over 'enabled'.\n"
         "#\n"
         "# enabled = 0|1     disable/enable one site\n"
         "# vmaddr  = 0x...   try this unslid address before scanning\n"
@@ -544,7 +594,7 @@ static void write_template(const char *path) {
         "#   inflateInit2_ inflate inflateEnd deflateInit2_ deflate deflateEnd\n"
         "#   crc32 adler32 deflateResetKeep inflateReset\n"
         "# byte patches:\n"
-        "#   XCHG_STATE_1 XCHG_STATE_2\n"
+        "#   XCHG_STATE_1 XCHG_STATE_2 WORKER_DEC WORKER_INC\n"
         "#\n"
         "# [inflateInit2_]\n"
         "# enabled = 1\n"
@@ -597,8 +647,12 @@ static site_override *find_override(const char *name) {
 // ---------------------------------------------------------------------------
 
 static int layer_env(int layer) {
-    const char *e = getenv(layer == SITE_LAYER_ZLIB ? "HOI4_SHIM_ZLIB"
-                                                    : "HOI4_SHIM_PATCH_XCHG");
+    const char *name = "HOI4_SHIM_PATCH_XCHG";
+    if (layer == SITE_LAYER_ZLIB)
+        name = "HOI4_SHIM_ZLIB";
+    else if (layer == SITE_LAYER_WORKER)
+        name = "HOI4_SHIM_PATCH_WORKER";
+    const char *e = getenv(name);
     if (!e)
         return -1;
     return atoi(e) != 0;

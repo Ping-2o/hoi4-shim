@@ -134,7 +134,7 @@ test_hook: test/test_hook.c test/test_stubs.S src/hook.h
 	  -o $@ test/test_hook.c test/test_stubs.S -Wl,-undefined,dynamic_lookup
 
 # Same runtime resolution as test_hook: hoi4_shim_test_patch lives in the shim.
-test_patch: test/test_patch.c test/test_patch_stubs.S src/patch.h
+test_patch: test/test_patch.c test/test_patch_stubs.S src/patch.h src/hook.h src/sites.h
 	$(CC) -arch $(ARCH) -O1 -Wall -Isrc \
 	  -o $@ test/test_patch.c test/test_patch_stubs.S -Wl,-undefined,dynamic_lookup
 
@@ -149,6 +149,7 @@ testfile:
 
 test: all testfile
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_STATS=1 HOI4_SHIM_CACHE_ANY=1 ./test_prog testfile
+	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_REPORT=0 ./test_prog --negcache
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_ZLIB_STATS=1 ./test_hook
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null HOI4_SHIM_MIMALLOC_STATS=1 ./test_alloc
 	DYLD_INSERT_LIBRARIES=$(PWD)/shim.dylib HOI4_SHIM_LOG=0 HOI4_SHIM_SITES_INI=/dev/null ./test_patch
